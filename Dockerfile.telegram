@@ -1,0 +1,24 @@
+# Optional image for the second container in videobot-local.yml.
+# Build separately from the constrained runtime host.
+FROM debian:bookworm-slim AS build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates git binutils clang libc6-dev libstdc++-12-dev gperf cmake make libssl-dev zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+WORKDIR /src
+ARG BOT_API_REV=5df614c91dab8662cfbb24a501ec89949fdcfebb
+RUN git init . && git remote add origin https://github.com/tdlib/telegram-bot-api.git \
+    && git fetch --depth 1 origin "$BOT_API_REV" && git checkout --detach FETCH_HEAD \
+    && git submodule update --init --recursive --depth 1
+RUN CC=clang CXX=clang++ cmake -S . -B /build -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/opt/tg \
+    && cmake --build /build --target install --parallel 1 \
+    && strip /opt/tg/bin/telegram-bot-api
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates libssl3 libstdc++6 zlib1g \
+    && rm -rf /var/lib/apt/lists/*
+COPY --from=build /opt/tg/bin/telegram-bot-api /usr/local/bin/telegram-bot-api
+USER 10001:10001
+WORKDIR /var/lib/telegram-bot-api
+ENTRYPOINT ["/usr/local/bin/telegram-bot-api"]

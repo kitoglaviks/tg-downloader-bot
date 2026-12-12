@@ -1,0 +1,25 @@
+services:
+  bot:
+    build: .
+    env_file:
+      - .env
+    volumes:
+      - videobot-data:/data
+    restart: unless-stopped
+    cpus: "2.0"
+    mem_limit: "${BOT_MEMORY_LIMIT:-2g}"
+    init: true
+    stop_grace_period: 25s
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+
+volumes:
+  videobot-data:
