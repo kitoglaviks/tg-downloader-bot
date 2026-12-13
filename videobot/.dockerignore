@@ -1,0 +1,8 @@
+*
+!Dockerfile
+!requirements.txt
+!videobot/
+!videobot/*.py
+!videobot/avatar.png
+**/__pycache__/
+**/*.pyc

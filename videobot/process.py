@@ -3,6 +3,7 @@
 import asyncio
 import os
 import signal
+from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 
@@ -50,7 +51,9 @@ async def _kill(proc: asyncio.subprocess.Process) -> None:
     await proc.wait()
 
 
-async def run(args: list[str], folder: Path, timeout: int) -> bytes:
+async def run(
+    args: list[str], folder: Path, timeout: int, *, on_line: Callable[[bytes], None] | None = None
+) -> bytes:
     env = {
         key: value
         for key, value in os.environ.items()
@@ -74,7 +77,16 @@ async def run(args: list[str], folder: Path, timeout: int) -> bytes:
         stderr=asyncio.subprocess.PIPE,
         start_new_session=os.name == "posix",
     )
-    io = asyncio.create_task(proc.communicate())
+
+    async def read_output():
+        if on_line is None:
+            return await proc.stdout.read()
+        async for line in proc.stdout:
+            on_line(line)
+        return b""
+
+    # Drain both pipes concurrently. A slow Telegram request never runs in this loop.
+    io = asyncio.gather(read_output(), proc.stderr.read(), proc.wait())
     watchdog = asyncio.create_task(_watch_folder(folder))
     try:
         done, _ = await asyncio.wait(
@@ -84,7 +96,7 @@ async def run(args: list[str], folder: Path, timeout: int) -> bytes:
             raise MediaError("Время ожидания истекло. Попробуйте ещё раз или выберите ролик короче.")
         if watchdog in done:
             watchdog.result()
-        stdout, stderr = io.result()
+        stdout, stderr, _ = io.result()
         if proc.returncode:
             raise ToolError(stderr[-4000:].decode("utf-8", errors="replace"))
         return stdout

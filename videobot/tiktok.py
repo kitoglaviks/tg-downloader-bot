@@ -13,6 +13,7 @@ from yarl import URL
 
 from .links import TIKTOK_SHORT, tiktok_url
 from .process import MediaError
+from .progress import Report, byte_count, fraction
 
 log = logging.getLogger(__name__)
 SHORT_ERROR = (
@@ -52,7 +53,13 @@ def _client() -> aiohttp.ClientSession:
 
 
 async def _get(
-    client: aiohttp.ClientSession, url: str, limit: int, *, referer: str = "", head: bool = False
+    client: aiohttp.ClientSession,
+    url: str,
+    limit: int,
+    *,
+    referer: str = "",
+    head: bool = False,
+    report: Report | None = None,
 ) -> bytes | str:
     """Return bounded bytes or a Location. Every caller validates the next hop."""
     headers = {"Referer": referer} if referer else {}
@@ -78,6 +85,8 @@ async def _get(
                 if len(data) + len(chunk) > limit:
                     raise MediaError("Слишком большой файл TikTok для обработки.")
                 data.extend(chunk)
+                if report:
+                    report(byte_count(len(data), res.content_length or 0))
             return bytes(data)
     except (aiohttp.ClientError, TimeoutError, ValueError) as error:
         log.warning("TikTok %s (%s)", "cdn" if referer else "link", type(error).__name__)
@@ -185,11 +194,11 @@ async def read_post(url: str) -> PhotoPost:
     raise MediaError(UNAVAILABLE)
 
 
-async def _asset(client, url: str, post: PhotoPost, limit: int) -> bytes:
+async def _asset(client, url: str, post: PhotoPost, limit: int, report: Report | None = None) -> bytes:
     for _ in range(3):
         if not _asset_url(url):
             break
-        data = await _get(client, url, limit, referer=post.page)
+        data = await _get(client, url, limit, referer=post.page, report=report)
         if isinstance(data, bytes):
             return data
         try:
@@ -211,8 +220,11 @@ def _image_extension(data: bytes) -> str | None:
     return None
 
 
-async def download_photos(post: PhotoPost, folder: Path) -> list[Path]:
+async def download_photos(post: PhotoPost, folder: Path, *, report: Report | None = None) -> list[Path]:
+    completed = 0
+
     async def photo(index: int) -> Path:
+        nonlocal completed
         for url in post.images[index]:
             try:
                 data = await _asset(client, url, post, 10_000_000)
@@ -221,6 +233,9 @@ async def download_photos(post: PhotoPost, folder: Path) -> list[Path]:
             if extension := _image_extension(data):
                 path = folder / f"photo-{index + 1:02d}.{extension}"
                 path.write_bytes(data)
+                completed += 1
+                if report:
+                    report(fraction(completed, len(post.images), complete=completed == len(post.images)))
                 return path
         raise MediaError(EXPIRED)
 
@@ -240,11 +255,11 @@ async def download_photos(post: PhotoPost, folder: Path) -> list[Path]:
     return paths
 
 
-async def download_sound(post: PhotoPost, folder: Path) -> Path:
+async def download_sound(post: PhotoPost, folder: Path, *, report: Report | None = None) -> Path:
     if not post.sound:
         raise MediaError("В этой публикации нет доступного звука.")
     async with _client() as client:
-        data = await _asset(client, post.sound, post, 50_000_000)
+        data = await _asset(client, post.sound, post, 50_000_000, report)
     if data[4:8] == b"ftyp":
         extension = "m4a"
     elif data.startswith(b"ID3") or (len(data) > 1 and data[0] == 255 and data[1] & 224 == 224):

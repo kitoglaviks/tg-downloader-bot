@@ -1,0 +1,14 @@
+.env
+.env.*
+!.env.example
+.venv/
+__pycache__/
+*.py[cod]
+*.log
+.ruff_cache/
+.pytest_cache/
+.DS_Store
+data/
+*.sqlite3*
+
+telegram-api.env

@@ -13,6 +13,7 @@ from pathlib import Path
 from . import process
 from .links import video_url
 from .process import MediaError, ToolError, run
+from .progress import DOWNLOAD_TEMPLATE, Report, download_line, encode_line
 from .tiktok import PhotoPost, download_sound, read_post, resolve, short_url
 from .tiktok import download_photos as fetch_images
 
@@ -126,6 +127,10 @@ def number(value) -> float:
         return 0
 
 
+class RateLimited(MediaError):
+    """Further playlist requests should wait, keeping the current position."""
+
+
 class NoVideo(MediaError):
     """The extractor returned an audio-only publication."""
 
@@ -161,7 +166,7 @@ def describe(url: str, payload: bytes) -> Clip:
     return clip
 
 
-def ytdlp() -> list[str]:
+def ytdlp(*, playlist: bool = False) -> list[str]:
     args = [
         sys.executable,
         "-m",
@@ -169,11 +174,8 @@ def ytdlp() -> list[str]:
         "--ignore-config",
         "--no-plugin-dirs",
         "--use-extractors",
-        "youtube,tiktok,vm.tiktok,instagram",
+        "youtube:tab,youtube:playlist,youtube" if playlist else "youtube,tiktok,vm.tiktok,instagram",
         "--no-remote-components",
-        "--no-playlist",
-        "--playlist-items",
-        "1",
         "--no-cache-dir",
         "--no-progress",
         "--no-warnings",
@@ -187,6 +189,10 @@ def ytdlp() -> list[str]:
         "2",
         "--abort-on-unavailable-fragments",
     ]
+    if playlist:
+        args.extend(["--yes-playlist", "--flat-playlist", "--lazy-playlist"])
+    else:
+        args.extend(["--no-playlist", "--playlist-items", "1"])
     if shutil.which("node"):
         args.extend(["--js-runtimes", "node"])
     if os.getenv("SSL_CERT_FILE"):
@@ -203,8 +209,13 @@ def explain(error: ToolError) -> MediaError:
         return MediaError(
             "Этот формат недоступен. Попробуйте другой вариант или пришлите ссылку заново."
         )
-    if "429" in detail or "too many requests" in detail:
-        return MediaError("Площадка временно ограничила запросы. Попробуйте позже.")
+    if "http error 429" in detail or "too many requests" in detail:
+        return RateLimited("Площадка временно ограничила запросы. Попробуйте позже.")
+    if "http error 403" in detail:
+        return MediaError(
+            "Площадка отклонила запрос с сервера бота (HTTP 403). "
+            "Проверьте доступ без входа или повторите позже."
+        )
     if any(part in detail for part in ("sign in", "login required", "private video", "log in")):
         return MediaError(
             "Площадка требует входа. Бот работает только с открытыми роликами без авторизации."
@@ -244,7 +255,7 @@ async def inspect_link(url: str, folder: Path) -> Clip:
         raise
 
 
-def download_args(clip: Clip, choice: Choice) -> list[str]:
+def download_args(clip: Clip, choice: Choice, *, progress: bool = False) -> list[str]:
     args = ytdlp() + [
         "--no-simulate",
         "--max-filesize",
@@ -261,6 +272,17 @@ def download_args(clip: Clip, choice: Choice) -> list[str]:
         "--output",
         "input.%(ext)s",
     ]
+    if progress:
+        args.extend(
+            [
+                "--progress",
+                "--newline",
+                "--progress-delta",
+                "0.5",
+                "--progress-template",
+                DOWNLOAD_TEMPLATE,
+            ]
+        )
     if choice.kind == "a":
         # If only muxed video exists, prefer a smaller picture for equal audio quality.
         args.extend(["-f", "ba/b", "-S", "abr,asr,+res"])
@@ -276,23 +298,30 @@ def download_args(clip: Clip, choice: Choice) -> list[str]:
     return args
 
 
-async def download_photos(clip: Clip, choice: Choice, folder: Path) -> list[Path]:
+async def download_photos(
+    clip: Clip, choice: Choice, folder: Path, *, report: Report | None = None
+) -> list[Path]:
     if not clip.post or choice.kind != "p" or choice not in clip.choices():
         raise MediaError("Пришлите ссылку на фотопост TikTok.")
-    return await fetch_images(clip.post, folder)
+    return await fetch_images(clip.post, folder, report=report)
 
 
-async def download(clip: Clip, choice: Choice, folder: Path) -> Path:
+async def download(clip: Clip, choice: Choice, folder: Path, *, report: Report | None = None) -> Path:
     if choice not in clip.choices() or video_url(clip.url) != clip.url:
         raise MediaError("Выберите доступный вариант из меню.")
     if clip.post:
         if choice.kind != "a":
             raise MediaError("Выберите вариант MP3.")
-        return await download_sound(clip.post, folder)
+        return await download_sound(clip.post, folder, report=report)
     if clip.cached:
         (folder / "clip.json").write_bytes(clip.cached)
     try:
-        await run(download_args(clip, choice), folder, max(420, SOURCE_LIMIT // 700_000))
+        await run(
+            download_args(clip, choice, progress=report is not None),
+            folder,
+            max(420, SOURCE_LIMIT // 700_000),
+            on_line=(lambda line: download_line(line, report)) if report else None,
+        )
     except ToolError as error:
         raise explain(error) from None
     matches = [
@@ -468,7 +497,7 @@ def video_options(info: Streams, target: int, size: int, *, force_encode: bool =
     return args
 
 
-async def convert(source: Path, choice: Choice) -> Output:
+async def convert(source: Path, choice: Choice, *, report: Report | None = None) -> Output:
     info = await probe(source)
     args = [
         "ffmpeg",
@@ -489,6 +518,8 @@ async def convert(source: Path, choice: Choice) -> Output:
         "-map_chapters",
         "-1",
     ]
+    if report:
+        args.extend(["-nostats", "-progress", "pipe:1"])
     options = []
     if choice.kind == "a":
         if not info.audio:
@@ -523,6 +554,7 @@ async def convert(source: Path, choice: Choice) -> Output:
                 args + options + [str(target.resolve())],
                 source.parent,
                 max(600, UPLOAD_LIMIT // 250_000),
+                on_line=(lambda line: encode_line(line, info.duration, report)) if report else None,
             )
             if target.stat().st_size <= UPLOAD_LIMIT:
                 break

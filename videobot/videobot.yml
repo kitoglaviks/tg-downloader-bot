@@ -1,0 +1,114 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: videobot-data
+  labels:
+    app: videobot
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: videobot
+  labels:
+    app: videobot
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  revisionHistoryLimit: 3
+  selector:
+    matchLabels:
+      app: videobot
+  template:
+    metadata:
+      labels:
+        app: videobot
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: videobot
+          # Build and import this tag onto the nodes or set the registry image before applying.
+          image: videobot-bot:3.5.0
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: BOT_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: videobot-secret
+                  key: BOT_TOKEN
+            - name: ADMIN_IDS
+              valueFrom:
+                secretKeyRef:
+                  name: videobot-secret
+                  key: ADMIN_IDS
+                  optional: true
+            - name: ALLOWED_USER_IDS
+              valueFrom:
+                secretKeyRef:
+                  name: videobot-secret
+                  key: ALLOWED_USER_IDS
+                  optional: true
+            - name: DB_PATH
+              value: /data/bot.sqlite3
+            - name: BOT_TIMEZONE
+              value: Europe/Moscow
+            - name: HEARTBEAT_PATH
+              value: /tmp/bot-alive
+            - name: HOME
+              value: /tmp
+            - name: BOT_API_BASE
+              value: ""
+            - name: UPLOAD_LIMIT_MB
+              value: "49"
+          resources:
+            requests:
+              cpu: 500m
+              memory: 512Mi
+              ephemeral-storage: 1Gi
+            limits:
+              cpu: "2"
+              memory: 2Gi
+              ephemeral-storage: 4Gi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: temp
+              mountPath: /tmp
+          readinessProbe:
+            exec:
+              command: ["python", "-c", "import os,time,sys; p='/tmp/bot-alive'; sys.exit(not (os.path.isfile(p) and time.time()-os.stat(p).st_mtime<90))"]
+            periodSeconds: 15
+            timeoutSeconds: 5
+          livenessProbe:
+            exec:
+              command: ["python", "-c", "import os,time,sys; p='/tmp/bot-alive'; sys.exit(not (os.path.isfile(p) and time.time()-os.stat(p).st_mtime<120))"]
+            initialDelaySeconds: 90
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: videobot-data
+        - name: temp
+          emptyDir:
+            sizeLimit: 3Gi

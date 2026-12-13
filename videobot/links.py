@@ -25,7 +25,7 @@ def tiktok_url(host: str, path: str) -> str | None:
     return None
 
 
-def video_url(text: str) -> str | None:
+def _shared_link(text: str):
     # The mobile apps often add a caption before or after the URL.
     text = text.replace("\u200b", "").replace("\ufeff", "")
     found = re.findall(r"(?i)https?://[^\s<>\"']+", text)
@@ -37,7 +37,44 @@ def video_url(text: str) -> str | None:
     if not found:
         raw = "https://" + raw
     try:
-        parts = urlsplit(raw)
+        return urlsplit(raw)
+    except ValueError:
+        return None
+
+
+PLAYLIST_BASE = "https://www.youtube.com/playlist?list="
+
+
+def playlist_url(text: str) -> str | None:
+    parts = _shared_link(text)
+    if not parts:
+        return None
+    host = parts.netloc.lower()
+    direct = host in YOUTUBE | {"music.youtube.com"} and parts.path.rstrip("/") == "/playlist"
+    if not direct and not (host in YOUTUBE | {"youtu.be", "www.youtu.be"} and video_url(text)):
+        return None
+    try:
+        params = parse_qs(parts.query, max_num_fields=80)
+    except ValueError:
+        return None
+    keys = params.get("list", [])
+    # Do not expand an infinite radio mix (RD...), personal history or a channel.
+    if len(keys) != 1 or not re.fullmatch(r"(?:PL|UU|FL|OLAK5uy_)[A-Za-z0-9_-]{8,100}", keys[0]):
+        return None
+    url = PLAYLIST_BASE + keys[0]
+    if direct and "index" in params:
+        index = params["index"][0]
+        if not re.fullmatch("[1-9][0-9]{0,5}", index):
+            return None
+        url += f"&index={index}"
+    return url
+
+
+def video_url(text: str) -> str | None:
+    parts = _shared_link(text)
+    if not parts:
+        return None
+    try:
         # Compare the complete authority. Credentials, IP addresses and ports fail.
         host = parts.netloc.lower()
         path = parts.path.rstrip("/")

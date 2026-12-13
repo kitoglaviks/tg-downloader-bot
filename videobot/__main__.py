@@ -16,14 +16,16 @@ from dotenv import load_dotenv
 from .bot import VideoBot
 from .media import configure_limits
 from .runtime import api_settings, make_bot
-from .store import Store
+from .store import DOWNLOAD_PRICE, Store
 
 log = logging.getLogger(__name__)
 
 COMMANDS = [
-    BotCommand(command="start", description="Как скачать видео или MP3"),
+    BotCommand(command="start", description="Как скачать видео, плейлист или MP3"),
     BotCommand(command="help", description="Форматы и ограничения"),
-    BotCommand(command="limits", description="Остаток и бонус за подписку"),
+    BotCommand(command="limits", description="Скачивания и бонусы на сегодня"),
+    BotCommand(command="buy", description=f"Купить одно скачивание за {DOWNLOAD_PRICE} ⭐"),
+    BotCommand(command="luck", description="Испытать удачу · выиграть от 1 до 3 скачиваний"),
     BotCommand(command="premium", description="Управление подпиской за Stars"),
     BotCommand(command="terms", description="Условия использования и подписки"),
     BotCommand(command="paysupport", description="Помощь с оплатой и возвратом"),

@@ -1,0 +1,6 @@
+aiohttp>=3.9.0,<3.15
+yarl>=1.12,<2
+aiogram==3.34.0
+python-dotenv==1.2.4
+yt-dlp[default]==2026.12.6
+tzdata>=2025.2
