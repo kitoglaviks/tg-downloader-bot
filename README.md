@@ -30,12 +30,3 @@ Copy [videobot/.env.example](videobot/.env.example) to `.env` in the repository 
 ```sh
 docker compose up -d --build
 ```
-
-## Tests
-
-Run from the repository root with Python 3.12 and FFmpeg installed.
-
-```sh
-python -m pip install -r requirements.txt
-python -m unittest discover -s videobot/tests -t videobot
-```
