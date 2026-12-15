@@ -7,6 +7,8 @@ from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 
+from .i18n import t
+
 TEMP_LIMIT = 850_000_000
 
 
@@ -26,7 +28,7 @@ async def _watch_folder(folder: Path) -> None:
             with suppress(FileNotFoundError):
                 total += entry.stat().st_size
         if total > TEMP_LIMIT:
-            raise MediaError("Для обработки нужно слишком много места. Выберите качество ниже.")
+            raise MediaError(t("process.space"))
 
 
 async def _kill(proc: asyncio.subprocess.Process) -> None:
@@ -93,7 +95,7 @@ async def run(
             (io, watchdog), timeout=timeout, return_when=asyncio.FIRST_COMPLETED
         )
         if not done:
-            raise MediaError("Время ожидания истекло. Попробуйте ещё раз или выберите ролик короче.")
+            raise MediaError(t("process.timeout"))
         if watchdog in done:
             watchdog.result()
         stdout, stderr, _ = io.result()

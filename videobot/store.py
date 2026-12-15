@@ -78,6 +78,9 @@ class Store:
                 revision INTEGER NOT NULL DEFAULT 0
             );
             INSERT OR IGNORE INTO settings(id) VALUES(1);
+            CREATE TABLE IF NOT EXISTS user_languages (
+                uid INTEGER PRIMARY KEY, language TEXT NOT NULL CHECK(language IN ('ru','en'))
+            );
             CREATE TABLE IF NOT EXISTS daily (
                 day TEXT NOT NULL, uid INTEGER NOT NULL, used INTEGER NOT NULL DEFAULT 0,
                 paid INTEGER NOT NULL DEFAULT 0, bonus_channel INTEGER, shown INTEGER NOT NULL DEFAULT 0,
@@ -142,6 +145,21 @@ class Store:
                             AND NOT EXISTS(SELECT 1 FROM charges WHERE payload=invoices.payload)""",
                 (self.now() - 7 * 86400,),
             )
+
+    def language(self, uid: int) -> str | None:
+        row = self.db.execute("SELECT language FROM user_languages WHERE uid=?", (uid,)).fetchone()
+        return row["language"] if row else None
+
+    def set_language(self, uid: int, language: str | None) -> None:
+        with self.db:
+            if language is None:
+                self.db.execute("DELETE FROM user_languages WHERE uid=?", (uid,))
+            else:
+                self.db.execute(
+                    """INSERT INTO user_languages(uid, language) VALUES(?, ?)
+                    ON CONFLICT(uid) DO UPDATE SET language=excluded.language""",
+                    (uid, language),
+                )
 
     def settings(self):
         return self.db.execute("SELECT * FROM settings WHERE id=1").fetchone()

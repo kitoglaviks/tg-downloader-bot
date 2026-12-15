@@ -9,11 +9,12 @@ from unittest.mock import AsyncMock, patch
 from aiogram.methods import GetUpdates
 from aiogram.types import SuccessfulPayment, Update
 
-from tests.test_access import ADMIN, TelegramFixture, receipt
-from tests.test_bot import CLIP, URL, USER, message_data
-from videobot.bot import Job, SentFile
+from videobot.bot import FileCaption, Job, SentFile
 from videobot.media import Choice, MediaError
 from videobot.store import Store
+
+from .test_access import ADMIN, TelegramFixture, receipt
+from .test_bot import CLIP, URL, USER, message_data
 
 
 def purchase(payload, charge="one"):
@@ -262,7 +263,9 @@ class CreditBotTests(TelegramFixture, unittest.IsolatedAsyncioTestCase):
             await self.cb(f"{job.key}:v720")
             await job.task
         self.assertEqual(self.s.balance(USER).credits, 1)
-        self.svc.files[(USER, URL, Choice("v", 720))] = SentFile("cached", "ok", time.monotonic() + 999)
+        self.svc.files[(USER, URL, Choice("v", 720))] = SentFile(
+            "cached", FileCaption("ok", 1, "1280×720"), time.monotonic() + 999
+        )
         for _ in range(2):
             await self.cb(f"{job.key}:v720")
             await job.task

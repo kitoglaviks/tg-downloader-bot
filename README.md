@@ -2,6 +2,10 @@
 
 Send a public YouTube, TikTok, or Instagram link in a private chat. Choose MP4 (up to 1080p) or MP3 (128, 192, or 320 kbps). The bot sends YouTube playlists one file at a time and TikTok photos separately from audio.
 
+MP4 and MP3 captions include up to 100 chapters from the source metadata or timestamped descriptions. Longer lists continue in replies. Chapter titles keep their original language.
+
+The bot uses Russian for Russian Telegram clients and English for other languages. If Telegram sends no language tag, it uses Russian. Use `/language` to save a preference or switch back to automatic selection.
+
 Five downloads per day are free. Check your balance with `/limits` or try `/luck` for a bonus. When sales are enabled, `/buy` adds one download for one Telegram Star. Admins manage sales and promotions in `/admin`.
 
 ## Kubernetes

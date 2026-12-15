@@ -12,10 +12,16 @@ from aiogram.types import (
     LabeledPrice,
 )
 
+from .i18n import t
 from .store import ATTEMPT_PRICE, DOWNLOAD_PRICE, WIN_ONE_IN, Store, draw_prize
 
 CHANCE = f"{100 // WIN_ONE_IN}%"
-RULES = f"Шанс выиграть от 1 до 3 скачиваний — {CHANCE}. При выигрыше все три приза равновероятны."
+
+
+def rules() -> str:
+    return t("luck.rules", chance=CHANCE)
+
+
 # These are short fixed-width text frames. No files, rendering service or media uploads.
 FRAMES = (
     r"""        __  __
@@ -56,38 +62,38 @@ class Luck:
 
     def offer(self, uid: int, day: str):
         if self.store.can_buy_attempt(uid, day):
-            return action(f"Ещё одна попытка · {ATTEMPT_PRICE} ⭐", f"offer:{day}")
+            return action(t("luck.again", attempt_price=ATTEMPT_PRICE), f"offer:{day}")
         return None
 
     async def show(self, uid: int):
         b = self.store.balance(uid)
         zone = self.store.zone.key
-        text = f"🍀 Бонус дня\n\n{RULES}\nБонус действует до 00:00 ({zone})."
+        text = t("luck.main", rules=rules(), zone=zone)
         if b.admin:
-            text += "\n\nДемо для администратора. Списаний и призов нет."
-            markup = action("Пробная попытка", "demo")
+            text += t("luck.demo")
+            markup = action(t("luck.try_demo"), "demo")
         elif b.premium:
-            await self.bot.send_message(uid, "У вас Premium. Скачивания уже без дневного лимита.")
+            await self.bot.send_message(uid, t("luck.premium"))
             return
         else:
             if b.free_used:
-                text += "\n\nБесплатная попытка использована. Следующая — после полуночи."
+                text += t("luck.used")
                 markup = self.offer(uid, b.day)
             else:
-                text += "\n\nСегодня доступна одна бесплатная попытка."
-                markup = action("🍀 Испытать удачу бесплатно", f"free:{b.day}")
-            text += f"\nВыиграно сегодня — {b.wins}. Осталось скачиваний — {b.remaining}."
+                text += t("luck.available")
+                markup = action(t("luck.play"), f"free:{b.day}")
+            text += t("luck.stats", wins=b.wins, remaining=b.remaining)
             last = self.store.last_paid_attempt(uid, b.day)
             if last:
-                result = f"+{last['prize']}" if last["prize"] else "без приза"
-                text += f"\nПоследняя платная попытка №{last['id']} — {result}."
+                result = f"+{last['prize']}" if last["prize"] else t("luck.nothing")
+                text += t("luck.last", id=last["id"], result=result)
         await self.bot.send_message(uid, text, reply_markup=markup)
 
     async def animate(self, uid: int, title: str, message_id: int | None) -> int | None:
         # Payment and outcome are durable before the first edit. Skip to text on API errors.
         try:
             for frame in FRAMES:
-                text = f"{escape(title)}\n<pre>{frame}</pre>\nОткрываем подарок…"
+                text = t("luck.opening", title=escape(title), frame=frame)
                 if message_id is None:
                     msg = await self.bot.send_message(uid, text, parse_mode="HTML")
                     message_id = msg.message_id
@@ -117,38 +123,42 @@ class Luck:
         message_id: int | None = None,
         demo: bool = False,
     ):
-        title = f"Попытка №{number} · {ATTEMPT_PRICE} ⭐" if number else "Бесплатная попытка"
+        title = (
+            t("luck.paid_title", number=number, attempt_price=ATTEMPT_PRICE)
+            if number
+            else t("luck.free_title")
+        )
         if demo:
-            title = "Демо для администратора"
+            title = t("luck.demo_title")
         if self.store.day() == day:
             message_id = await self.animate(uid, title, message_id)
         b = self.store.balance(uid)
-        label = "скачивание" if prize == 1 else "скачивания"
+        label = t("luck.download") if prize == 1 else t("luck.downloads")
         markup = None
         if demo:
-            outcome = f"Выпало +{prize}" if prize else "В этот раз без приза"
-            text = f"{outcome}. Лимит не менялся."
-            markup = action("Повторить демо", "demo")
+            outcome = t("luck.demo_win", prize=prize) if prize else t("luck.demo_loss")
+            text = t("luck.demo_result", outcome=outcome)
+            markup = action(t("luck.repeat_demo"), "demo")
         elif day != b.day:
-            result = f"Выигрыш +{prize} действовал до полуночи." if prize else "Без приза."
-            text = f"{day} · {result} Новая попытка — /luck."
+            result = t("luck.expired", prize=prize) if prize else t("luck.loss")
+            text = t("luck.new_day", day=day, result=result)
         elif number and self.store.receipt(number)["refunded"]:
-            text = "Оплата возвращена. Проверьте остаток через /limits."
+            text = t("luck.refunded")
         else:
             text = (
-                f"🎉 +{prize} {label} до 00:00 ({self.store.zone.key})!"
+                t("luck.win", prize=prize, label=label, zone=self.store.zone.key)
                 if prize
-                else "В этот раз без приза."
+                else t("luck.no_win")
             )
-            text += f"\nДоступно скачиваний — {b.remaining}."
+            text += t("luck.remaining", remaining=b.remaining)
             if prize:
-                text += "\nПришлите ссылку или нажмите «Продолжить» под плейлистом."
+                text += t("luck.resume")
             if b.free_used:
-                text += "\nСледующая бесплатная попытка — после полуночи."
+                text += t("luck.next")
             elif not b.unlimited:
-                text += "\nДоступна бесплатная попытка на сегодня — /luck."
+                text += t("luck.free_today")
             if number:
-                text += "\nПоддержка — /paysupport."
+                text += t("luck.support")
             markup = self.offer(uid, day)
         if message_id:
             frame = REVEAL.format(value=f"+{prize}" if prize else "--")
@@ -170,7 +180,7 @@ class Luck:
     async def paid(self, uid: int, charge: str):
         receipt = self.store.attempt_receipt(uid, charge)
         if not receipt or receipt["refunded"]:
-            await self.bot.send_message(uid, "Проверьте статус попытки через /luck или /paysupport.")
+            await self.bot.send_message(uid, t("luck.status"))
             return
         await self.result(uid, receipt["day"], receipt["prize"], number=receipt["id"])
 
@@ -183,50 +193,51 @@ class Luck:
             return
         match = re.fullmatch(r"(free|offer|buy):(\d{4}-\d{2}-\d{2})", code)
         if not match or match[2] != self.store.day():
-            await self.bot.send_message(uid, "Кнопка устарела. Откройте /luck заново.")
+            await self.bot.send_message(uid, t("luck.stale"))
             return
         kind, day = match.groups()
         if kind == "free":
             prize = self.store.free_attempt(uid, day)
             if prize is None:
-                await self.bot.send_message(
-                    uid, "Бесплатная попытка недоступна. Текущий результат — /luck."
-                )
+                await self.bot.send_message(uid, t("luck.unavailable"))
             else:
                 await self.result(uid, day, prize, message_id=message_id)
             return
         if not self.store.can_buy_attempt(uid, day):
-            await self.bot.send_message(uid, "Платная попытка сейчас недоступна. Проверьте /luck.")
+            await self.bot.send_message(uid, t("luck.paid_unavailable"))
             return
         if kind == "offer":
             alternative = (
-                f"\n\nГарантированное скачивание за {DOWNLOAD_PRICE} ⭐ — /buy."
+                t("luck.alternative", download_price=DOWNLOAD_PRICE)
                 if self.store.settings()["download_sales"]
                 else ""
             )
             await self.bot.send_message(
                 uid,
-                f"🍀 Одна попытка за {ATTEMPT_PRICE} ⭐\n\n{RULES} Звёзды списываются и при проигрыше. "
-                f"Приз действует до ближайшей полуночи ({self.store.zone.key}). "
-                "Вывести приз в деньги или передать его нельзя. Автопродления нет.\n\n"
-                f"Условия — /terms. Поддержка и возвраты — /paysupport.{alternative}",
-                reply_markup=action(f"Принимаю условия · счёт на {ATTEMPT_PRICE} ⭐", f"buy:{day}"),
+                t(
+                    "luck.offer",
+                    attempt_price=ATTEMPT_PRICE,
+                    rules=rules(),
+                    zone=self.store.zone.key,
+                    alternative=alternative,
+                ),
+                reply_markup=action(t("luck.accept", attempt_price=ATTEMPT_PRICE), f"buy:{day}"),
             )
             return
         payload = self.store.attempt_invoice(uid, day)
         if not payload:
-            await self.bot.send_message(uid, "Обновите меню командой /luck.")
+            await self.bot.send_message(uid, t("luck.refresh"))
             return
         try:
             await self.bot.send_invoice(
                 uid,
-                title="Испытать удачу · одна попытка",
-                description=f"{RULES} Бонус до 00:00 ({self.store.zone.key}). Разовая оплата, без подписки.",
+                title=t("luck.invoice_title"),
+                description=t("luck.invoice_description", rules=rules(), zone=self.store.zone.key),
                 payload=payload,
                 provider_token="",
                 currency="XTR",
-                prices=[LabeledPrice(label="Одна попытка", amount=ATTEMPT_PRICE)],
+                prices=[LabeledPrice(label=t("luck.one"), amount=ATTEMPT_PRICE)],
                 start_parameter="luck",
             )
         except TelegramAPIError:
-            await self.bot.send_message(uid, "Не удалось выставить счёт. Повторите /luck позже.")
+            await self.bot.send_message(uid, t("luck.invoice_error"))

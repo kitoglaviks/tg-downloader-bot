@@ -11,18 +11,14 @@ from urllib.parse import urljoin, urlsplit
 import aiohttp
 from yarl import URL
 
+from .i18n import t
 from .links import TIKTOK_SHORT, tiktok_url
 from .process import MediaError
 from .progress import Report, byte_count, fraction
 
 log = logging.getLogger(__name__)
-SHORT_ERROR = (
-    "Не удалось раскрыть короткую ссылку TikTok. Откройте публикацию в браузере "
-    "и пришлите полный адрес с /video/ или /photo/."
-)
-PRIVATE = "Бот может получать только открытые публикации TikTok, доступные без входа."
-UNAVAILABLE = "TikTok не отдал данные фотопоста. Проверьте доступность публикации или повторите позже."
-EXPIRED = "Не удалось получить файл с TikTok. Пришлите ссылку заново, чтобы обновить адреса файлов."
+
+
 CDN = re.compile(r"(?:[a-z0-9-]+\.)+(?:tiktokcdn(?:-eu|-us|-in)?|tiktokv|tiktok)\.com")
 STATE = re.compile(
     rb"""<script\b[^>]*\bid=["']__UNIVERSAL_DATA_FOR_REHYDRATION__["'][^>]*>(.*?)</script>""",
@@ -63,7 +59,11 @@ async def _get(
 ) -> bytes | str:
     """Return bounded bytes or a Location. Every caller validates the next hop."""
     headers = {"Referer": referer} if referer else {}
-    failure = AssetUnavailable(EXPIRED) if referer else MediaError(UNAVAILABLE if limit else SHORT_ERROR)
+    failure = (
+        AssetUnavailable(t("tiktok.expired"))
+        if referer
+        else MediaError(t("tiktok.unavailable") if limit else t("tiktok.short"))
+    )
     request = client.head if head else client.get
     try:
         async with request(URL(url, encoded=True), allow_redirects=False, headers=headers) as res:
@@ -72,18 +72,16 @@ async def _get(
             if res.status != 200:
                 log.warning("TikTok %s HTTP %d", "cdn" if referer else "link", res.status)
                 if res.status == 429:
-                    raise MediaError("TikTok временно ограничил запросы. Попробуйте позже.")
+                    raise MediaError(t("tiktok.rate_limit"))
                 if res.status in {401, 403} and not referer:
-                    raise MediaError(
-                        "TikTok ограничил доступ к публикации с сервера бота. Попробуйте позже."
-                    )
+                    raise MediaError(t("tiktok.forbidden"))
                 raise failure
             if not limit:
                 return b""
             data = bytearray()
             async for chunk in res.content.iter_chunked(64 * 1024):
                 if len(data) + len(chunk) > limit:
-                    raise MediaError("Слишком большой файл TikTok для обработки.")
+                    raise MediaError(t("tiktok.large"))
                 data.extend(chunk)
                 if report:
                     report(byte_count(len(data), res.content_length or 0))
@@ -122,7 +120,7 @@ async def resolve(url: str) -> str:
                 url = target
     except (ValueError, TimeoutError):
         pass
-    raise MediaError(SHORT_ERROR)
+    raise MediaError(t("tiktok.short"))
 
 
 def _asset_url(url: object) -> bool:
@@ -147,26 +145,26 @@ def parse_post(body: bytes, page: str) -> PhotoPost | None:
         if not detail:
             return None
         if detail.get("statusCode") in (10216, 10222):
-            raise MediaError(PRIVATE)
+            raise MediaError(t("tiktok.private"))
         if detail.get("statusCode") != 0:
-            raise MediaError(UNAVAILABLE)
+            raise MediaError(t("tiktok.unavailable"))
         item = detail["itemInfo"]["itemStruct"]
         if str(item["id"]) != page.rsplit("/", 1)[-1]:
-            raise MediaError(UNAVAILABLE)
+            raise MediaError(t("tiktok.unavailable"))
         if any(item.get(k) for k in ("privateItem", "secret", "forFriend", "isProhibited", "takeDown")):
-            raise MediaError(PRIVATE)
+            raise MediaError(t("tiktok.private"))
         post = item.get("imagePost") or {}
         photos = post.get("images")
         if not isinstance(photos, list) or not photos:
             return None
         if len(photos) > MAX_PHOTOS:
-            raise MediaError(f"В одном фотопосте поддерживается до {MAX_PHOTOS} фотографий.")
+            raise MediaError(t("tiktok.max_photos", max_photos=MAX_PHOTOS))
         images = []
         for photo in photos:
             urls = photo["imageURL"]["urlList"]
             safe = tuple(dict.fromkeys(u for u in urls if _asset_url(u)))[:3]
             if not safe:
-                raise MediaError(UNAVAILABLE)
+                raise MediaError(t("tiktok.unavailable"))
             images.append(safe)
         music = item.get("music") or {}
         sound = music.get("playUrl")
@@ -175,9 +173,9 @@ def parse_post(body: bytes, page: str) -> PhotoPost | None:
         seconds = music.get("duration")
         duration = seconds if sound and isinstance(seconds, (float, int)) and 0 < seconds <= 86400 else 0
         title = " ".join(str(post.get("title") or item.get("desc") or "").split())[:160]
-        return PhotoPost(page, title or "Фотографии из TikTok", tuple(images), sound, duration)
+        return PhotoPost(page, title or t("tiktok.default_title"), tuple(images), sound, duration)
     except (KeyError, ValueError, TypeError, AttributeError, RecursionError):
-        raise MediaError(UNAVAILABLE) from None
+        raise MediaError(t("tiktok.unavailable")) from None
 
 
 async def read_post(url: str) -> PhotoPost:
@@ -187,11 +185,11 @@ async def read_post(url: str) -> PhotoPost:
             body = await _get(client, page, 4_000_000)
             if isinstance(body, str):
                 if "/login" in body:
-                    raise MediaError(PRIVATE)
+                    raise MediaError(t("tiktok.private"))
                 continue
             if result := parse_post(body, page):
                 return result
-    raise MediaError(UNAVAILABLE)
+    raise MediaError(t("tiktok.unavailable"))
 
 
 async def _asset(client, url: str, post: PhotoPost, limit: int, report: Report | None = None) -> bytes:
@@ -205,7 +203,7 @@ async def _asset(client, url: str, post: PhotoPost, limit: int, report: Report |
             url = urljoin(url, data)
         except ValueError:
             break
-    raise AssetUnavailable(EXPIRED)
+    raise AssetUnavailable(t("tiktok.expired"))
 
 
 def _image_extension(data: bytes) -> str | None:
@@ -237,7 +235,7 @@ async def download_photos(post: PhotoPost, folder: Path, *, report: Report | Non
                 if report:
                     report(fraction(completed, len(post.images), complete=completed == len(post.images)))
                 return path
-        raise MediaError(EXPIRED)
+        raise MediaError(t("tiktok.expired"))
 
     paths = []
     try:
@@ -251,13 +249,13 @@ async def download_photos(post: PhotoPost, folder: Path, *, report: Report | Non
                         raise result
                     paths.append(result)
     except TimeoutError:
-        raise MediaError("TikTok слишком долго отдаёт фотографии. Попробуйте позже.") from None
+        raise MediaError(t("tiktok.timeout")) from None
     return paths
 
 
 async def download_sound(post: PhotoPost, folder: Path, *, report: Report | None = None) -> Path:
     if not post.sound:
-        raise MediaError("В этой публикации нет доступного звука.")
+        raise MediaError(t("tiktok.no_audio"))
     async with _client() as client:
         data = await _asset(client, post.sound, post, 50_000_000, report)
     if data[4:8] == b"ftyp":
@@ -265,7 +263,7 @@ async def download_sound(post: PhotoPost, folder: Path, *, report: Report | None
     elif data.startswith(b"ID3") or (len(data) > 1 and data[0] == 255 and data[1] & 224 == 224):
         extension = "mp3"
     else:
-        raise MediaError(EXPIRED)
+        raise MediaError(t("tiktok.expired"))
     path = folder / f"sound.{extension}"
     path.write_bytes(data)
     return path

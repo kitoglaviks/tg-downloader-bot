@@ -9,9 +9,10 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import EditMessageText, GetUpdates
 from aiogram.types import SuccessfulPayment, Update
 
-from tests.test_access import ADMIN, TelegramFixture, receipt
-from tests.test_bot import USER, message_data
 from videobot.store import Store, draw_prize
+
+from .test_access import ADMIN, TelegramFixture, receipt
+from .test_bot import USER, message_data
 
 
 def spin_payment(payload, charge="stars1"):

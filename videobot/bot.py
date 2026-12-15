@@ -24,13 +24,16 @@ from aiogram.types import (
     InputMediaDocument,
     InputMediaPhoto,
     Message,
+    ReplyParameters,
 )
 
 from . import media as formats
-from .access import ADMIN_ACCESS, Access
+from .access import Access
+from .chapters import Chapter, with_chapters
+from .i18n import megabytes, t
+from .language import Language
 from .links import PLAYLIST_BASE, playlist_url, video_url
 from .media import (
-    TOO_LARGE,
     Choice,
     Clip,
     MediaError,
@@ -51,37 +54,6 @@ MAX_MENUS = 64
 MAX_JOBS = 10
 MAX_FILES = 256
 LINK_LIFETIME = 120
-HELP = (
-    "Пришлите ссылку на открытое видео из YouTube, TikTok или Instagram, плейлист YouTube "
-    "или фотопост TikTok.\n\n"
-    "📋 Плейлист — выберите формат один раз. Каждый ролик придёт отдельным файлом.\n"
-    "🎬 MP4 — выберите разрешение до 1080p.\n"
-    "📷 TikTok — фото из поста и звук можно скачать отдельно.\n"
-    "🎧 MP3 — только звук, 128, 192 или 320 кбит/с.\n\n"
-    "Подойдут и короткие ролики Shorts и Reels. Для карусели Instagram беру первое доступное видео. "
-    "Покажу варианты с учётом длительности и размера файла.\n\n"
-    "Используйте только свои записи или материалы, на скачивание и обработку которых "
-    "у вас есть разрешение, включая звук.\n\n"
-    "{account}\n"
-    "/cancel — отменить загрузку\n/id — узнать свой Telegram ID"
-)
-USER_HELP = (
-    f"Бесплатно — {FREE} скачиваний в день. За подписку на канал во время акции — ещё {BONUS}.\n"
-    "/luck — шанс выиграть от 1 до 3 скачиваний до полуночи\n"
-    f"/buy — купить одно скачивание за {DOWNLOAD_PRICE} ⭐ без срока действия\n"
-    "/limits — остаток и бонус\n/premium — подписка за Stars"
-)
-ADMIN_HELP = (
-    ADMIN_ACCESS + "\n/admin — панель управления\n/luck — испытать удачу в деморежиме\n/limits — проверить доступ"
-)
-BAD_LINK = (
-    "Пришлите одну ссылку на видео, плейлист YouTube или фотопост TikTok. "
-    "Если короткая ссылка не работает, откройте публикацию в браузере и скопируйте её адрес."
-)
-BUSY = "Уже обрабатываю ваш запрос. Для отмены нажмите /cancel."
-EXPIRED = "Меню больше не действует. Пришлите ссылку заново."
-OVERLOAD = "Сейчас много запросов. Повторите через минуту."
-DENIED = "Доступ к этому боту ограничен. Ваш ID можно узнать командой /id."
 
 
 def duration_text(seconds: float) -> str:
@@ -94,24 +66,23 @@ def menu_text(clip: Clip) -> str:
     duration = f" · {duration_text(clip.duration)}" if clip.duration else ""
     if clip.post:
         sound = (
-            f"Звук скачивается отдельно в MP3{duration}." if clip.audio_choices() else "Звук недоступен."
+            t("menu.audio_separate", duration=duration) if clip.audio_choices() else t("menu.no_audio")
         )
-        return (
-            f"{clip.title}\n\n📷 Фото в публикации — {len(clip.post.images)}. {sound}\n\n"
-            "Выберите, что скачать. Скачивайте только материалы, на которые у вас есть права."
-        )
+        return t("menu.photos", title=clip.title, count=len(clip.post.images), sound=sound)
     video = any(c.kind == "v" for c in clip.choices())
     note = ""
     if not clip.has_audio:
-        note = "В ролике нет звука.\n"
+        note = t("menu.silent")
     elif not video:
-        note = "Поместится только звук.\n"
+        note = t("menu.audio_only")
     elif not clip.sides:
-        note = "Разрешение может быть ниже выбранного, если оригинал меньше.\n"
-    return (
-        f"{clip.title}{duration}\n\n{note}Выберите формат. Лимит бота — {formats.UPLOAD_LIMIT // 1_000_000} МБ.\n\n"
-        "Выбор подтверждает, что вы вправе скачать, преобразовать и получить "
-        "этот материал, включая звук."
+        note = t("menu.resolution")
+    return t(
+        "menu.video",
+        title=clip.title,
+        duration=duration,
+        note=note,
+        limit=formats.UPLOAD_LIMIT // 1_000_000,
     )
 
 
@@ -127,16 +98,16 @@ def keyboard(
         return InlineKeyboardButton(text=text, callback_data=f"{key}:{code}")
 
     if again:
-        return InlineKeyboardMarkup(inline_keyboard=[[button("Другой формат", "more")]])
+        return InlineKeyboardMarkup(inline_keyboard=[[button(t("button.format"), "more")]])
     video = [button(c.label, c.code) for c in choices or [] if c.kind == "v"]
     rows = [video[i : i + 2] for i in range(0, len(video), 2)]
     if select:
-        rows.extend([[button("Только этот ролик", "one")], [button("Весь плейлист", "all")]])
+        rows.extend([[button(t("button.one"), "one")], [button(t("button.playlist"), "all")]])
     if resume:
-        rows.append([button("▶️ Продолжить", "resume")])
+        rows.append([button(t("button.resume"), "resume")])
     rows.extend([button(c.label, c.code)] for c in choices or [] if c.kind == "p")
     rows.extend([button("🎧 " + c.label, c.code)] for c in choices or [] if c.kind == "a")
-    rows.append([button("Отмена", "cancel")])
+    rows.append([button(t("button.cancel"), "cancel")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -165,10 +136,42 @@ class Job:
 
 
 @dataclass(frozen=True)
+class FileCaption:
+    """Cache source facts so a resend uses the current language and playlist position."""
+
+    title: str
+    size: int
+    dimensions: str = ""
+    silent: bool = False
+    chapters: tuple[Chapter, ...] = ()
+
+    def render(self, prefix: str, choice: Choice) -> tuple[str, tuple[str, ...]]:
+        label = choice.label if choice.kind == "a" else f"MP4 · {self.dimensions}"
+        base = f"{prefix}{self.title}\n{label} · {megabytes(self.size, 2)}"
+        if self.silent and choice.kind == "v":
+            base += t("caption.silent")
+        return with_chapters(base, self.chapters)
+
+
+@dataclass(frozen=True)
 class SentFile:
     file_id: str
-    caption: str
+    caption: FileCaption
     expires: float
+
+
+@dataclass(frozen=True)
+class Delivery:
+    message_id: int | None = None
+    replies: tuple[str, ...] = ()
+
+    async def send_replies(self, bot: Bot, user: int) -> None:
+        # A failed optional reply must never cause a duplicate delivery or refund.
+        if self.message_id and self.replies:
+            reply = ReplyParameters(message_id=self.message_id)
+            with suppress(TelegramAPIError):
+                for part in self.replies:
+                    await bot.send_message(user, part, reply_parameters=reply, disable_notification=True)
 
 
 class VideoBot:
@@ -183,6 +186,7 @@ class VideoBot:
     ):
         self.bot = bot
         self.store = store or Store()
+        self.language = Language(bot, self.store)
         self.access = Access(bot, self.store, admins or set(), allowed)
         self.heartbeat = os.getenv("HEARTBEAT_PATH")
         self.jobs: dict[int, Job] = {}
@@ -202,6 +206,7 @@ class VideoBot:
 
     def dispatcher(self) -> Dispatcher:
         dp = Dispatcher()
+        dp.update.outer_middleware(self.language.middleware)
         dp.message.register(self.message)
         dp.callback_query.register(self.callback)
         dp.pre_checkout_query.register(self.access.checkout)
@@ -263,9 +268,11 @@ class VideoBot:
         if job.busy:
             job.task.cancel()
             await asyncio.gather(job.task, return_exceptions=True)
-        note = "Отменено. Можете прислать другую ссылку."
+        note = t("status.cancelled")
         if job.playlist and job.playlist.choice and not job.playlist.finished:
-            note = f"Остановлено. {job.playlist.summary()}\nПродолжить позже с этой ссылки\n{job.playlist.resume_url}"
+            note = t(
+                "playlist.stopped", summary=job.playlist.summary(), resume_url=job.playlist.resume_url
+            )
         await self.status(job, note)
 
     async def message(self, message: Message) -> None:
@@ -279,8 +286,11 @@ class VideoBot:
         user = message.from_user.id
         text = (message.text or message.caption or "").strip()
         command = text.split(maxsplit=1)[0].split("@")[0].lower() if text else ""
+        if command == "/language":
+            await self.language.show(user)
+            return
         if command == "/id":
-            await self.bot.send_message(user, f"Ваш Telegram ID — {user}")
+            await self.bot.send_message(user, t("help.id", user=user))
             return
         if command in {"/paysupport", "/support", "/privacy", "/terms"} or (
             command == "/premium" and self.store.active(user)
@@ -288,28 +298,32 @@ class VideoBot:
             await self.access.message(user, text, command)
             return
         if not self.access.permitted(user):
-            await self.bot.send_message(user, DENIED)
+            await self.bot.send_message(user, t("error.denied"))
             return
         if await self.access.message(user, text, command):
             return
         self.prune()
         job = self.jobs.get(user)
         if command in {"/start", "/help"}:
-            account = ADMIN_HELP if user in self.access.admins else USER_HELP
-            await self.bot.send_message(user, HELP.format(account=account))
+            account = (
+                t("access.admin") + t("help.admin")
+                if user in self.access.admins
+                else t("help.user", free=FREE, bonus=BONUS, download_price=DOWNLOAD_PRICE)
+            )
+            await self.bot.send_message(user, t("help.main", account=account))
         elif command == "/cancel":
             if job:
                 await self.cancel(job)
             else:
-                await self.bot.send_message(user, "Сейчас нет активной загрузки.")
+                await self.bot.send_message(user, t("status.idle"))
         elif job and job.busy:
-            await self.bot.send_message(user, BUSY)
+            await self.bot.send_message(user, t("error.busy"))
         elif not (url := video_url(text) or playlist_url(text)):
-            await self.bot.send_message(user, BAD_LINK)
+            await self.bot.send_message(user, t("error.link"))
         elif not self.store.balance(user).allowed:
-            await self.access.limits(user, "Лимит на сегодня исчерпан. ")
+            await self.access.limits(user, t("limits.exhausted"))
         elif self.full():
-            await self.bot.send_message(user, OVERLOAD)
+            await self.bot.send_message(user, t("error.overload"))
         else:
             if not job and len(self.jobs) >= MAX_MENUS:
                 idle = min((j for j in self.jobs.values() if not j.busy), key=lambda j: j.updated)
@@ -328,6 +342,9 @@ class VideoBot:
             job.task = asyncio.create_task(self.process(job))
 
     async def callback(self, callback: CallbackQuery) -> None:
+        if (callback.data or "").startswith("language:"):
+            await self.language.callback(callback)
+            return
         if await self.access.callback(callback):
             return
         self.prune()
@@ -342,18 +359,20 @@ class VideoBot:
             or callback.message.message_id != job.message_id
             or not self.access.permitted(user)
         ):
-            await self.bot.answer_callback_query(callback.id, text=EXPIRED, show_alert=True)
+            await self.bot.answer_callback_query(callback.id, text=t("error.expired"), show_alert=True)
             return
         if code == "cancel":
             await self.cancel(job)
             await self.bot.answer_callback_query(callback.id)
             return
         if job.busy:
-            await self.bot.answer_callback_query(callback.id, text=BUSY)
+            await self.bot.answer_callback_query(callback.id, text=t("error.busy"))
             return
         if job.collection_url and code in ("one", "all"):
             if self.full():
-                await self.bot.answer_callback_query(callback.id, text=OVERLOAD, show_alert=True)
+                await self.bot.answer_callback_query(
+                    callback.id, text=t("error.overload"), show_alert=True
+                )
                 return
             if code == "all":
                 job.url, job.clip = job.collection_url, None
@@ -369,14 +388,16 @@ class VideoBot:
                 choice = next((c for c in FORMATS if c.code == code), None)
             if not choice or self.full():
                 await self.bot.answer_callback_query(
-                    callback.id, text=OVERLOAD if choice else EXPIRED, show_alert=True
+                    callback.id,
+                    text=t("error.overload") if choice else t("error.expired"),
+                    show_alert=True,
                 )
                 return
             job.task = asyncio.create_task(self.process(job, choice))
             await self.bot.answer_callback_query(callback.id)
             return
         if not job.clip or job.collection_url:
-            await self.bot.answer_callback_query(callback.id, text=EXPIRED)
+            await self.bot.answer_callback_query(callback.id, text=t("error.expired"))
             return
         if code == "more":
             job.updated = time.monotonic()
@@ -386,7 +407,7 @@ class VideoBot:
         choice = next((c for c in job.clip.choices() if c.code == code), None)
         if not choice or self.full():
             await self.bot.answer_callback_query(
-                callback.id, text=OVERLOAD if choice else EXPIRED, show_alert=True
+                callback.id, text=t("error.overload") if choice else t("error.expired"), show_alert=True
             )
             return
         job.task = asyncio.create_task(self.process(job, choice))
@@ -394,12 +415,10 @@ class VideoBot:
 
     async def show_menu(self, job: Job) -> None:
         if job.collection_url:
-            await self.status(
-                job, "Ссылка ведёт на видео в плейлисте. Что скачать?", keyboard(job.key, select=True)
-            )
+            await self.status(job, t("playlist.choose"), keyboard(job.key, select=True))
             return
         if job.url.startswith(PLAYLIST_BASE):
-            await self.status(job, "Читаю список видео на YouTube…", keyboard(job.key))
+            await self.status(job, t("playlist.reading"), keyboard(job.key))
             async with self.fetches:
                 with TemporaryDirectory(prefix="videobot-") as temp:
                     job.playlist = await inspect_playlist(job.url, Path(temp))
@@ -408,21 +427,21 @@ class VideoBot:
             await self.status(job, menu, keyboard(job.key, FORMATS))
             return
         if not job.clip:
-            await self.status(job, "Проверяю ссылку и доступные форматы…", keyboard(job.key))
+            await self.status(job, t("status.checking"), keyboard(job.key))
             async with self.fetches:
                 with TemporaryDirectory(prefix="videobot-") as temp:
                     job.clip = await inspect_link(job.url, Path(temp))
                     job.inspected = time.monotonic()
         await self.status(job, menu_text(job.clip), keyboard(job.key, job.clip.choices()))
 
-    async def deliver(self, job: Job, choice: Choice) -> None:
-        if await self.resend(job, choice):
-            return
+    async def deliver(self, job: Job, choice: Choice) -> Delivery:
+        if cached := await self.resend(job, choice):
+            return cached
         if self.workspaces.locked():
-            job.progress.begin("Запрос в очереди. Жду свободного места…")
+            job.progress.begin(t("status.queued"))
         async with self.workspaces:
             with TemporaryDirectory(prefix="videobot-") as temp:
-                await self.prepare(job, choice, Path(temp))
+                return await self.prepare(job, choice, Path(temp))
 
     async def run_playlist(self, job: Job, choice: Choice) -> None:
         listing = job.playlist
@@ -437,20 +456,23 @@ class VideoBot:
             balance = self.store.balance(job.user)
             if not balance.allowed:
                 return
+            delivery = None
             job.progress.heading = listing.heading
-            job.progress.begin("Проверяю доступные форматы…")
+            job.progress.begin(t("status.formats"))
             try:
                 async with self.fetches:
                     with TemporaryDirectory(prefix="videobot-") as temp:
                         job.clip = await inspect_link(url, Path(temp))
                 selected = choose_format(job.clip, choice)
                 job.progress.heading += "\n" + job.clip.title[:85]
-                await self.deliver(job, selected)
+                delivery = await self.deliver(job, selected)
             except RateLimited:
                 raise
             except (MediaError, TelegramEntityTooLarge) as error:
                 listing.skipped.append(listing.cursor + 1)
-                listing.last_error = str(error) if isinstance(error, MediaError) else TOO_LARGE
+                listing.last_error = (
+                    str(error) if isinstance(error, MediaError) else t("media.too_large")
+                )
             else:
                 self.store.delivered(job.user, balance)
                 listing.sent += 1
@@ -458,17 +480,19 @@ class VideoBot:
                 # Do not keep old signed URLs or payloads for a large playlist.
                 job.clip = None
             listing.cursor += 1
+            if delivery:
+                await delivery.send_replies(self.bot, job.user)
 
     async def transfer(self, job: Job, choice: Choice) -> None:
         balance = self.store.balance(job.user)
         if not balance.allowed:
-            await self.access.limits(job.user, "Лимит на сегодня исчерпан. ")
+            await self.access.limits(job.user, t("limits.exhausted"))
             return
         cancel = keyboard(job.key)
         progress = job.progress
         listing = job.playlist
         progress.heading = listing.heading if listing else ""
-        progress.begin(f"Начинаю загрузку · {choice.label}", bar(0))
+        progress.begin(t("status.start", label=choice.label), bar(0))
         await self.status(job, progress.text(), cancel)
 
         async def edit(text: str):
@@ -480,28 +504,32 @@ class VideoBot:
             if listing:
                 await self.run_playlist(job, choice)
             else:
-                await self.deliver(job, choice)
+                delivery = await self.deliver(job, choice)
                 self.store.delivered(job.user, balance)
+                await delivery.send_replies(self.bot, job.user)
         remaining = self.store.balance(job.user)
-        suffix = "" if remaining.unlimited else f"\nДоступно скачиваний — {remaining.remaining}. /limits"
+        suffix = "" if remaining.unlimited else t("status.remaining", remaining=remaining.remaining)
         if listing and not listing.finished:
             await self.status(
                 job,
-                f"Плейлист · {fraction(listing.cursor, len(listing.entries))}\n"
-                f"Дневной лимит исчерпан. {listing.summary()}\n"
-                f"Продолжить с №{listing.cursor + 1} после пополнения лимита можно кнопкой "
-                f"или по ссылке\n{listing.resume_url}",
+                t(
+                    "playlist.paused",
+                    progress=fraction(listing.cursor, len(listing.entries)),
+                    summary=listing.summary(),
+                    position=listing.cursor + 1,
+                    resume_url=listing.resume_url,
+                ),
                 keyboard(job.key, resume=True),
             )
             await self.access.limits(job.user)
             return
         if listing:
             if not listing.sent:
-                await self.status(job, "Не удалось отправить файлы. " + listing.summary())
+                await self.status(job, t("playlist.failed") + listing.summary())
                 return
-            done = "Плейлист обработан. " + listing.summary()
+            done = t("playlist.finished") + listing.summary()
         else:
-            done = "Фото отправлены." if choice.kind == "p" else "Готово. Файл отправлен."
+            done = t("status.photos_sent") if choice.kind == "p" else t("status.sent")
         with suppress(TelegramAPIError):
             await self.status(
                 job, f"{bar(100)}\n{done}{suffix}", None if listing else keyboard(job.key, again=True)
@@ -520,16 +548,16 @@ class VideoBot:
                 job.inspected = 0.0
                 notice = str(error)
             except TelegramEntityTooLarge:
-                notice = TOO_LARGE
+                notice = t("media.too_large")
             except TelegramRetryAfter as error:
-                notice = f"Telegram просит подождать {error.retry_after} с. Попробуйте ещё раз."
+                notice = t("error.wait", retry_after=error.retry_after)
                 await asyncio.sleep(min(error.retry_after, 10))
             except TelegramAPIError:
-                notice = "Сбой отправки в Telegram. Попробуйте ещё раз."
+                notice = t("error.send")
             except Exception as error:  # noqa: BLE001 - last boundary of a background task
                 # No raw error messages, tokens, signed URLs or private titles in logs.
                 log.error("Ошибка обработки (%s)", type(error).__name__)
-                notice = "Не удалось подготовить файл. Попробуйте другой ролик или повторите позже."
+                notice = t("error.prepare")
             if job.playlist and job.playlist.choice and not job.playlist.finished:
                 await self.status(
                     job,
@@ -547,19 +575,20 @@ class VideoBot:
         finally:
             job.updated = time.monotonic()
 
-    async def resend(self, job: Job, choice: Choice) -> bool:
+    async def resend(self, job: Job, choice: Choice) -> Delivery | None:
         key = (job.user, job.clip.url if job.clip else job.url, choice)
         sent = self.files.get(key)
         if not sent or sent.expires <= time.monotonic():
-            return False
+            return None
         self.files.move_to_end(key)
         prefix = f"{job.playlist.cursor + 1:03d} · " if job.playlist else ""
+        caption, replies = sent.caption.render(prefix, choice)
         try:
             if choice.kind == "a":
-                await self.bot.send_audio(job.user, audio=sent.file_id, caption=prefix + sent.caption)
+                message = await self.bot.send_audio(job.user, audio=sent.file_id, caption=caption)
             else:
-                await self.bot.send_video(
-                    job.user, video=sent.file_id, caption=prefix + sent.caption, supports_streaming=True
+                message = await self.bot.send_video(
+                    job.user, video=sent.file_id, caption=caption, supports_streaming=True
                 )
         except TelegramBadRequest as error:
             detail = error.message.lower()
@@ -575,32 +604,32 @@ class VideoBot:
             ):
                 raise
             self.files.pop(key, None)
-            return False
-        return True
+            return None
+        return Delivery(message.message_id if replies else None, replies)
 
-    async def prepare(self, job: Job, choice: Choice, folder: Path) -> None:
+    async def prepare(self, job: Job, choice: Choice, folder: Path) -> Delivery:
         clip = job.clip
         assert clip is not None
         progress = job.progress
         if choice.kind == "p":
-            progress.begin("Скачиваю фото из TikTok…", bar(0))
+            progress.begin(t("status.get_photos"), bar(0))
             async with self.fetches:
                 paths = await download_photos(clip, choice, folder, report=progress.report)
-            progress.begin("Отправляю фото в Telegram…", bar(0))
+            progress.begin(t("status.send_photos"), bar(0))
             await self.send_photos(job.user, paths, report=progress.report)
-            return
-        progress.begin(f"Скачиваю · {choice.label}", bar(0))
+            return Delivery()
+        progress.begin(t("status.download", label=choice.label), bar(0))
         async with self.fetches:
             path = await download(clip, choice, folder, report=progress.report)
         if self.encoder.locked():
-            progress.begin("Жду своей очереди на обработку…")
+            progress.begin(t("status.wait"))
         async with self.encoder:
-            progress.begin(f"Обрабатываю · {choice.label}", bar(0))
+            progress.begin(t("status.convert", label=choice.label), bar(0))
             output = await convert(path, choice, report=progress.report)
         if output.path != path:
             path.unlink(missing_ok=True)
-        progress.begin("Отправляю в Telegram…", bar(0))
-        await self.upload(
+        progress.begin(t("status.upload"), bar(0))
+        return await self.upload(
             job.user,
             clip,
             choice,
@@ -657,39 +686,43 @@ class VideoBot:
         *,
         report: Report | None = None,
         number: int | None = None,
-    ) -> None:
+    ) -> Delivery:
         prefix = f"{number:03d} · " if number else ""
         name = prefix + display_name(clip.title)
-        size = f"{output.path.stat().st_size / 1_000_000:.2f} МБ".replace(".", ",")
+        info = FileCaption(
+            clip.title,
+            output.path.stat().st_size,
+            f"{output.width}×{output.height}",
+            output.silent,
+            tuple(c for c in clip.chapters if c.start < output.duration),
+        )
+        caption, replies = info.render(prefix, choice)
         if choice.kind == "a":
-            caption = f"{clip.title}\n{choice.label} · {size}"
             sent = await self.bot.send_audio(
                 user,
                 audio=UploadFile(output.path, f"{name}-{choice.value}.mp3", report),
                 duration=output.duration,
                 title=clip.title[:64],
                 request_timeout=formats.upload_timeout(),
-                caption=prefix + caption,
+                caption=caption,
             )
             media = sent.audio if sent else None
         else:
-            dim = f"{output.width}×{output.height}"
-            sound = " · без звука" if output.silent else ""
-            caption = f"{clip.title}\nMP4 · {dim} · {size}{sound}"
             sent = await self.bot.send_video(
                 user,
-                video=UploadFile(output.path, f"{name}-{dim}.mp4", report),
+                video=UploadFile(output.path, f"{name}-{info.dimensions}.mp4", report),
                 duration=output.duration,
                 width=output.width,
                 height=output.height,
                 supports_streaming=True,
                 request_timeout=formats.upload_timeout(),
-                caption=prefix + caption,
+                caption=caption,
             )
             media = sent.video if sent else None
         if media and media.file_id:
             key = (user, clip.url, choice)
-            self.files[key] = SentFile(media.file_id, caption, time.monotonic() + MENU_LIFETIME)
+            self.files[key] = SentFile(media.file_id, info, time.monotonic() + MENU_LIFETIME)
             self.files.move_to_end(key)
             if len(self.files) > MAX_FILES:
                 self.files.popitem(last=False)
+        return Delivery(sent.message_id if replies else None, replies)

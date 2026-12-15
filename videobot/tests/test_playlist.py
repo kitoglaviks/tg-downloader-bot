@@ -11,13 +11,14 @@ from aiogram import Bot
 from aiogram.exceptions import TelegramNetworkError
 from aiogram.methods import SendVideo
 
-from tests.test_bot import USER, message_data
-from tests.test_credits import buy
 from videobot.bot import VideoBot
 from videobot.links import PLAYLIST_BASE, playlist_url, video_url
 from videobot.media import Choice, Clip, MediaError, Output, RateLimited, explain
 from videobot.playlist import choose_format, inspect_playlist, parse_playlist
 from videobot.process import ToolError
+
+from .test_bot import USER, message_data
+from .test_credits import buy
 
 KEY = "PL1234567890_-abcdef"
 LIST = PLAYLIST_BASE + KEY

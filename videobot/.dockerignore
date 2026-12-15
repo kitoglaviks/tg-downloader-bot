@@ -3,6 +3,7 @@
 !requirements.txt
 !videobot/
 !videobot/*.py
-!videobot/avatar.png
+!videobot/locales/
+!videobot/locales/*.json
 **/__pycache__/
 **/*.pyc

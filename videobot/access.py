@@ -17,46 +17,27 @@ from aiogram.types import (
     PreCheckoutQuery,
 )
 
-from .luck import RULES, Luck
+from .i18n import t
+from .luck import Luck, rules
 from .store import ATTEMPT_PRICE, BONUS, DOWNLOAD_PRICE, FREE, PERIOD, Store
 
 log = logging.getLogger(__name__)
 HANDLE = re.compile(r"@([A-Za-z][A-Za-z0-9_]{3,31})")
-ADMIN_ACCESS = "♾ Вы администратор. Скачивания без дневного лимита и рекламы."
-DOWNLOAD_TERMS = (
-    f"Одно скачивание за {DOWNLOAD_PRICE} ⭐. Разовая оплата без автопродления. "
-    "Покупка не сгорает в полночь. Сначала расходуются дневной лимит и бонусы. "
-    "Купленное скачивание списывается только после успешной отправки. "
-    "В плейлисте каждый файл считается отдельно."
-)
-TERMS = (
-    "У администраторов нет дневного лимита. "
-    f"Бесплатно — {FREE} скачиваний в сутки, включая повторы. Ошибки и отмена до отправки бесплатны. "
-    "Для плейлиста каждый отправленный ролик или аудиофайл считается отдельно. "
-    "Все фото одного поста за одно нажатие считаются одной отправкой, MP3 — отдельной. "
-    f"Во время акции за подписку на канал можно получить ещё {BONUS} скачиваний до полуночи, "
-    "один раз в день.\n\n"
-    f"Покупка через /buy. {DOWNLOAD_TERMS}\n\n"
-    f"Испытать удачу — /luck. Одна бесплатная попытка в день. {RULES} "
-    f"При открытых продажах следующая попытка стоит {ATTEMPT_PRICE} ⭐, без автопродления. "
-    "Оплачивается попытка, выигрыш не гарантирован. Призы суммируются до полуночи по времени "
-    "бота (/limits). Обменять их на деньги или передать нельзя.\n\n"
-    "Premium снимает дневную квоту и убирает рекламу. Ограничения на размер, "
-    "доступность ролика и один активный запрос остаются. Оплата в Stars каждые 30 дней. "
-    "Отключить автопродление можно в /premium. Доступ сохранится до конца оплаченного срока.\n\n"
-    "Используйте только материалы, которые вам разрешено скачивать и преобразовывать. "
-    "Поддержка и запросы на возврат — /paysupport. Данные — /privacy."
-)
-PRIVACY = (
-    "Для квот и статистики бот хранит числовой Telegram ID, результаты попыток, дневные счётчики и ID канала бонуса "
-    "за сегодня и 30 прошлых дней. При проверке подписки бот запрашивает у Telegram статус участия. "
-    "Для учёта покупок, подписки и возвратов в базе остаются сведения о счетах, платежах "
-    "и использовании купленных скачиваний. "
-    "Ссылки на ролики и названия в базу не записываются. Меню и идентификаторы готовых файлов "
-    "хранятся в памяти до 10 минут после использования. Для обработки ссылки бот обращается к площадке. "
-    "Временные файлы удаляются после обработки. Отправленные файлы остаются в Telegram. "
-    "По вопросам о данных напишите в /paysupport."
-)
+
+
+def download_terms() -> str:
+    return t("access.download_terms", download_price=DOWNLOAD_PRICE)
+
+
+def terms() -> str:
+    return t(
+        "access.terms",
+        free=FREE,
+        bonus=BONUS,
+        download_terms=download_terms(),
+        rules=rules(),
+        attempt_price=ATTEMPT_PRICE,
+    )
 
 
 def buttons(*rows: tuple[str, str]) -> InlineKeyboardMarkup:
@@ -118,40 +99,45 @@ class Access:
     async def limits(self, uid: int, prefix: str = ""):
         b = self.store.balance(uid)
         if b.admin:
-            note = "\nУправление действующей платной подпиской — /premium." if b.premium else ""
+            note = t("access.admin_subscription") if b.premium else ""
             if b.credits:
-                note += f"\nКупленных скачиваний в запасе — {b.credits}. Пока действует безлимит, они сохраняются."
-            await self.send(uid, ADMIN_ACCESS + note)
+                note += t("access.admin_credits", credits=b.credits)
+            await self.send(uid, t("access.admin") + note)
             return
         if b.premium:
             await self.premium(uid)
             return
         cfg = self.store.settings()
         rows = []
-        text = f"{prefix}Дневной остаток — {b.daily_remaining} из {b.limit}.\nСброс в 00:00 ({self.store.zone.key})."
+        text = t(
+            "limits.daily",
+            prefix=prefix,
+            daily_remaining=b.daily_remaining,
+            limit=b.limit,
+            zone=self.store.zone.key,
+        )
         if b.credits or cfg["download_sales"]:
-            text += f"\nКупленные скачивания без срока действия — {b.credits}.\nВсего доступно — {b.remaining}."
+            text += t("limits.credits", credits=b.credits, remaining=b.remaining)
         if not b.free_used:
-            rows.append(("🍀 Выиграть 1–3 скачивания · бесплатно", "plan:luck:open"))
+            rows.append((t("limits.play"), "plan:luck:open"))
         else:
-            text += f"\n🍀 Бесплатная попытка использована. Выиграно скачиваний — {b.wins}."
+            text += t("limits.used", wins=b.wins)
             if cfg["wheel_sales"]:
-                rows.append((f"🍀 Ещё одна попытка · {ATTEMPT_PRICE} ⭐", f"plan:luck:offer:{b.day}"))
+                rows.append((t("limits.again", attempt_price=ATTEMPT_PRICE), f"plan:luck:offer:{b.day}"))
         if cfg["ads"] and not b.bonus:
-            text += (
-                f"\n\nРеклама · @{cfg['username']}\n{cfg['copy']}\n"
-                f"Подпишитесь и подтвердите участие, чтобы получить ещё {BONUS} скачиваний сегодня."
+            text += t(
+                "ad.offer", username=cfg["username"], copy=cfg["copy"] or t("ad.default"), bonus=BONUS
             )
             rows.extend(
                 [
-                    ("Перейти в канал", f"https://t.me/{cfg['username']}"),
-                    (f"Проверить подписку · +{BONUS}", f"plan:claim:{cfg['revision']}"),
+                    (t("ad.open"), f"https://t.me/{cfg['username']}"),
+                    (t("ad.verify", bonus=BONUS), f"plan:claim:{cfg['revision']}"),
                 ]
             )
         if cfg["download_sales"] and cfg["contact"]:
-            rows.append((f"Купить 1 скачивание · {DOWNLOAD_PRICE} ⭐", "plan:download"))
+            rows.append((t("limits.buy", download_price=DOWNLOAD_PRICE), "plan:download"))
         if cfg["sales"]:
-            rows.append((f"Premium · {cfg['price']} ⭐ за 30 дней", "plan:premium"))
+            rows.append((t("limits.premium", price=cfg["price"]), "plan:premium"))
         await self.send(uid, text, *rows)
         if cfg["ads"] and not b.bonus:
             self.store.impression(uid)
@@ -160,83 +146,93 @@ class Access:
         cfg = self.store.settings()
         balance = self.store.balance(uid)
         if balance.unlimited or balance.bonus:
-            await self.limits(uid, "Бонус уже учтён. ")
+            await self.limits(uid, t("ad.granted"))
             return
         if not cfg["ads"] or cfg["revision"] != revision:
-            await self.limits(uid, "Условия изменились. ")
+            await self.limits(uid, t("ad.changed"))
             return
         try:
             channel = await self.bot.get_chat(cfg["channel"], request_timeout=6)
             if (channel.username or "").lower() != cfg["username"].lower():
-                await self.send(uid, "Адрес канала изменился. Сообщите администратору.")
+                await self.send(uid, t("ad.renamed"))
                 return
             member = await self.bot.get_chat_member(cfg["channel"], uid, request_timeout=6)
         except TelegramAPIError:
-            await self.send(uid, "Не удалось проверить участие. Попробуйте позже. Бонус не списан.")
+            await self.send(uid, t("ad.error"))
             return
         if not joined(member):
-            await self.send(uid, "Подписка пока не подтверждена. Вступите в канал и повторите проверку.")
+            await self.send(uid, t("ad.join"))
             return
         if self.store.grant(uid, revision):
             await self.send(
                 uid,
-                f"Начислено +{BONUS} скачиваний до полуночи. Осталось {self.store.balance(uid).remaining}. "
-                "Пришлите ссылку или выберите формат в предыдущем меню.",
+                t("ad.success", bonus=BONUS, remaining=self.store.balance(uid).remaining),
             )
         else:
-            await self.limits(uid, "Условия изменились или бонус уже выдан. ")
+            await self.limits(uid, t("ad.stale"))
 
     async def panel(self, uid: int, note: str = ""):
         self.pending.pop(uid, None)
         cfg = self.store.settings()
         n, views, claims, paying = self.store.stats()
         free, paid, wins = self.store.luck_stats()
-        channel = f"@{cfg['username']}" if cfg["channel"] else "не задан"
-        text = (
-            f"{note}Управление ботом\n\nСегодня · {self.store.day()}\n"
-            f"Успешных скачиваний — {n}\nУвидели рекламу — {views} чел.\nПолучили бонус — {claims} чел.\n"
-            f"Активных Premium — {paying}\n\n"
-            f"Разовые скачивания · {DOWNLOAD_PRICE} ⭐ · продано сегодня — {self.store.downloads_sold()}\n"
-            f"Продажи скачиваний {'включены' if cfg['download_sales'] else 'выключены'}\n\n"
-            f"🍀 Попытки за сегодня · бесплатных {free}, платных {paid}, выигрышей {wins}\n"
-            f"Платные попытки {'включены' if cfg['wheel_sales'] else 'выключены'} · {ATTEMPT_PRICE} ⭐\n\n"
-            f"Реклама {'включена' if cfg['ads'] else 'выключена'} · {channel}\n{cfg['copy'] or ''}\n\n"
-            f"Новые подписки {'открыты' if cfg['sales'] else 'закрыты'} · {cfg['price'] or '—'} ⭐ / 30 дней\n"
-            f"Поддержка — {cfg['contact'] or 'не задана'}"
+        channel = f"@{cfg['username']}" if cfg["channel"] else t("admin.no_channel")
+        text = t(
+            "admin.panel",
+            note=note,
+            day=self.store.day(),
+            n=n,
+            views=views,
+            claims=claims,
+            paying=paying,
+            download_price=DOWNLOAD_PRICE,
+            sold=self.store.downloads_sold(),
+            downloads=t("admin.enabled") if cfg["download_sales"] else t("admin.disabled"),
+            free=free,
+            paid=paid,
+            wins=wins,
+            attempts=t("admin.enabled") if cfg["wheel_sales"] else t("admin.disabled"),
+            attempt_price=ATTEMPT_PRICE,
+            ads=t("admin.ads_on") if cfg["ads"] else t("admin.ads_off"),
+            channel=channel,
+            copy=cfg["copy"] or "",
+            sales=t("admin.open") if cfg["sales"] else t("admin.closed"),
+            price=cfg["price"] or "—",
+            contact=cfg["contact"] or t("admin.no_contact"),
         )
-        rows = [("Канал и текст рекламы", "adm:channel")]
+        rows = [(t("admin.ad"), "adm:channel")]
         if cfg["channel"]:
             rows.extend(
                 [
-                    ("Предпросмотр", "adm:preview"),
+                    (t("admin.preview"), "adm:preview"),
                     (
-                        "Остановить рекламу" if cfg["ads"] else "Запустить рекламу",
+                        t("admin.ad_stop") if cfg["ads"] else t("admin.ad_start"),
                         f"adm:ad:{int(not cfg['ads'])}:{cfg['revision']}",
                     ),
                 ]
             )
         rows.extend(
             [
-                ("Цена Premium", "adm:price"),
-                ("Контакт поддержки", "adm:contact"),
+                (t("admin.price"), "adm:price"),
+                (t("admin.contact"), "adm:contact"),
                 (
-                    "Отключить продажу скачиваний"
+                    t("admin.download_stop")
                     if cfg["download_sales"]
-                    else f"Включить скачивания за {DOWNLOAD_PRICE} ⭐",
+                    else t("admin.download_start", download_price=DOWNLOAD_PRICE),
                     f"adm:download:{int(not cfg['download_sales'])}",
                 ),
                 (
-                    "Отключить платные попытки"
+                    t("admin.luck_stop")
                     if cfg["wheel_sales"]
-                    else f"Включить попытки за {ATTEMPT_PRICE} ⭐",
+                    else t("admin.luck_start", attempt_price=ATTEMPT_PRICE),
                     f"adm:luck:{int(not cfg['wheel_sales'])}",
                 ),
-                ("Испытать удачу · демо", "plan:luck:open"),
+                (t("admin.demo"), "plan:luck:open"),
                 (
-                    "Приостановить продажи Premium" if cfg["sales"] else "Открыть продажи Premium",
+                    t("admin.premium_stop") if cfg["sales"] else t("admin.premium_start"),
                     f"adm:sales:{int(not cfg['sales'])}:{cfg['price']}",
                 ),
-                ("Обновить статистику", "adm:home"),
+                (t("admin.refresh"), "adm:home"),
             ]
         )
         await self.send(uid, text, *rows)
@@ -257,54 +253,59 @@ class Access:
                 parts = text.strip().split(maxsplit=1)
                 if not parts or not (m := HANDLE.fullmatch(parts[0])):
                     raise ValueError
-                copy = parts[1] if len(parts) > 1 else "Канал партнёра"
+                copy = parts[1] if len(parts) > 1 else ""
                 if len(copy) > 350:
                     raise ValueError
                 chat = await self.channel(m[1])
                 self.store.campaign(chat.id, chat.username, copy)
-                await self.panel(uid, "Канал проверен. Посмотрите объявление перед запуском.\n\n")
+                await self.panel(uid, t("admin.checked"))
             elif kind == "price":
                 if not re.fullmatch(r"[0-9]{1,5}", text):
                     raise ValueError
                 self.store.price(int(text))
                 await self.panel(
                     uid,
-                    "Цена изменена. Откройте продажи для новых подписок. Действующие сохраняют условия.\n\n",
+                    t("admin.price_changed"),
                 )
             else:
                 if not HANDLE.fullmatch(text):
                     raise ValueError
                 self.store.contact(text)
-                await self.panel(uid, "Контакт сохранён.\n\n")
+                await self.panel(uid, t("admin.saved"))
         except (ValueError, TelegramAPIError):
             self.pending[uid] = kind
             await self.send(
                 uid,
                 {
-                    "channel": "Проверьте @имя публичного канала, права администратора у бота и текст до 350 символов.",
-                    "price": "Введите целое число от 1 до 10 000.",
-                    "contact": "Введите @имя пользователя поддержки.",
+                    "channel": t("admin.channel_error"),
+                    "price": t("admin.price_error"),
+                    "contact": t("admin.contact_error"),
                 }[kind]
-                + " Повторите ввод или отправьте /admin.",
+                + t("admin.retry"),
             )
 
     async def admin_button(self, uid: int, data: str):
         cfg = self.store.settings()
         prompts = {
-            "channel": "Добавьте бота в администраторы публичного канала. Отправьте @имя и текст до 350 символов одним сообщением. Замена канала остановит текущую рекламу.",
-            "price": "Укажите цену в Stars за 30 дней, от 1 до 10 000. Изменение приостановит новые продажи до подтверждения.",
-            "contact": "Отправьте публичное @имя, по которому можно связаться с поддержкой.",
+            "channel": t("admin.channel_prompt"),
+            "price": t("admin.price_prompt"),
+            "contact": t("admin.contact_prompt"),
         }
         if data in prompts:
             self.pending[uid] = data
-            await self.send(uid, prompts[data], ("Назад", "adm:home"))
+            await self.send(uid, prompts[data], (t("button.back"), "adm:home"))
             return
         if data == "preview" and cfg["channel"]:
             await self.send(
                 uid,
-                f"Реклама · @{cfg['username']}\n{cfg['copy']}\nПодпишитесь и подтвердите участие, чтобы получить ещё {BONUS} скачиваний сегодня.",
-                ("Перейти в канал", f"https://t.me/{cfg['username']}"),
-                ("Назад", "adm:home"),
+                t(
+                    "ad.preview",
+                    username=cfg["username"],
+                    copy=cfg["copy"] or t("ad.default"),
+                    bonus=BONUS,
+                ),
+                (t("ad.open"), f"https://t.me/{cfg['username']}"),
+                (t("button.back"), "adm:home"),
             )
             return
         note = ""
@@ -315,21 +316,21 @@ class Access:
                     if (await self.channel(cfg["username"])).id != cfg["channel"]:
                         raise ValueError
                 except (TelegramAPIError, ValueError):
-                    await self.panel(uid, "Проверьте имя канала и права бота.\n\n")
+                    await self.panel(uid, t("admin.verify"))
                     return
             if not self.store.toggle_ad(enabled, int(m[2])):
-                note = "Настройки обновились. Проверьте канал.\n\n"
+                note = t("admin.changed")
         elif m := re.fullmatch(r"download:([01])", data):
             if not self.store.download_sales(m[1] == "1"):
-                note = "Для продажи скачиваний сначала укажите контакт поддержки.\n\n"
+                note = t("admin.contact_download")
         elif m := re.fullmatch(r"luck:([01])", data):
             if not self.store.luck_sales(m[1] == "1"):
-                note = "Для платных попыток сначала укажите контакт поддержки.\n\n"
+                note = t("admin.contact_luck")
         elif m := re.fullmatch(r"sales:([01]):(\d{1,5})", data):
             if not self.store.sales(m[1] == "1", int(m[2])):
-                note = "Сначала задайте цену и контакт поддержки, затем подтвердите актуальную цену.\n\n"
+                note = t("admin.contact_premium")
             elif m[1] == "0":
-                note = "Продажи Premium остановлены. Действующие подписки сохраняются.\n\n"
+                note = t("admin.paused")
         elif m := re.fullmatch(r"refund:(\d{1,18})", data):
             await self.refund(uid, int(m[1]), True)
             return
@@ -338,71 +339,74 @@ class Access:
     async def buy_download(self, uid: int, *, confirmed: bool = False):
         b = self.store.balance(uid)
         if b.unlimited:
-            await self.send(uid, "У вас уже безлимитные скачивания. Покупка не нужна.")
+            await self.send(uid, t("buy.unlimited"))
             return
         cfg = self.store.settings()
         if not cfg["download_sales"] or not cfg["contact"]:
-            await self.send(uid, "Продажа скачиваний сейчас закрыта. Проверить остаток — /limits.")
+            await self.send(uid, t("buy.closed"))
             return
         if not confirmed:
             await self.send(
                 uid,
-                f"{DOWNLOAD_TERMS}\n\nДневной остаток — {b.daily_remaining}. "
-                f"Купленных скачиваний в запасе — {b.credits}.\n"
-                "Счёт действует 15 минут. Условия — /terms. Поддержка — /paysupport.",
-                (f"Принимаю условия · счёт на {DOWNLOAD_PRICE} ⭐", "plan:download:confirm"),
+                t(
+                    "buy.offer",
+                    download_terms=download_terms(),
+                    daily_remaining=b.daily_remaining,
+                    credits=b.credits,
+                ),
+                (t("buy.accept", download_price=DOWNLOAD_PRICE), "plan:download:confirm"),
             )
             return
         payload = self.store.download_invoice(uid)
         if not payload:
-            await self.send(uid, "Обновите предложение командой /buy.")
+            await self.send(uid, t("buy.refresh"))
             return
         try:
             await self.bot.send_invoice(
                 uid,
-                title="Одно скачивание",
-                description=DOWNLOAD_TERMS,
+                title=t("buy.title"),
+                description=download_terms(),
                 payload=payload,
                 provider_token="",
                 currency="XTR",
-                prices=[LabeledPrice(label="Одно скачивание", amount=DOWNLOAD_PRICE)],
+                prices=[LabeledPrice(label=t("buy.title"), amount=DOWNLOAD_PRICE)],
                 start_parameter="download",
             )
         except TelegramAPIError:
-            await self.send(uid, "Не удалось выставить счёт. Повторите /buy позже.")
+            await self.send(uid, t("buy.invoice_error"))
 
     async def premium(self, uid: int):
         active = self.store.active(uid)
         if uid in self.admins and not active:
-            await self.send(uid, ADMIN_ACCESS + "\nПокупать Premium не нужно.")
+            await self.send(uid, t("access.admin") + t("premium.admin"))
             return
         if active:
-            rows = [] if active["stopped"] else [("Отключить продление", f"plan:stop:{active['id']}")]
+            rows = [] if active["stopped"] else [(t("premium.stop"), f"plan:stop:{active['id']}")]
             credits = self.store.balance(uid).credits
-            note = (
-                "Продление отключено."
-                if active["stopped"]
-                else "Управление продлением доступно и в Telegram."
-            )
+            note = t("premium.stopped") if active["stopped"] else t("premium.manage")
             if credits:
-                note += f"\nКупленных скачиваний в запасе — {credits}. На время Premium они сохраняются."
+                note += t("premium.credits", credits=credits)
             await self.send(
                 uid,
-                (ADMIN_ACCESS + "\n" if uid in self.admins else "")
-                + f"Premium до {self.when(active['expires'])}. Без дневной квоты и рекламы.\n"
-                f"Оплата №{active['id']} · {active['amount']} ⭐ за 30 дней. {note}",
+                (t("access.admin") + "\n" if uid in self.admins else "")
+                + t(
+                    "premium.active",
+                    expires=self.when(active["expires"]),
+                    id=active["id"],
+                    amount=active["amount"],
+                    note=note,
+                ),
                 *rows,
             )
             return
         cfg = self.store.settings()
         if not cfg["sales"]:
-            await self.send(uid, "Сейчас новые подписки закрыты. Бесплатный остаток — /limits.")
+            await self.send(uid, t("premium.closed"))
             return
         await self.send(
             uid,
-            f"Premium · {cfg['price']} ⭐ каждые 30 дней\n\n{TERMS}\n\n"
-            f"Поддержка — {cfg['contact']}. Подтвердите условия, чтобы получить счёт.",
-            ("Принимаю условия · получить счёт", f"plan:buy:{cfg['price']}"),
+            t("premium.offer", price=cfg["price"], terms=terms(), contact=cfg["contact"]),
+            (t("premium.accept"), f"plan:buy:{cfg['price']}"),
         )
 
     async def invoice(self, uid: int, amount: int):
@@ -413,8 +417,8 @@ class Access:
         payload = self.store.invoice(uid, amount)
         try:
             url = await self.bot.create_invoice_link(
-                title="Premium на 30 дней",
-                description="Без дневной квоты и рекламы. Автопродление каждые 30 дней. Управление в /premium.",
+                title=t("premium.title"),
+                description=t("premium.description"),
                 payload=payload,
                 provider_token="",
                 currency="XTR",
@@ -422,12 +426,12 @@ class Access:
                 subscription_period=PERIOD,
             )
         except TelegramAPIError:
-            await self.send(uid, "Не удалось открыть оплату. Повторите /premium позже.")
+            await self.send(uid, t("premium.error"))
             return
         await self.send(
             uid,
-            "Персональный счёт действителен 15 минут. Автопродление каждые 30 дней.",
-            (f"Оформить за {amount} ⭐", url),
+            t("premium.invoice"),
+            (t("premium.subscribe", amount=amount), url),
         )
 
     async def checkout(self, query: PreCheckoutQuery):
@@ -445,9 +449,7 @@ class Access:
         await self.bot.answer_pre_checkout_query(
             query.id,
             ok=ok,
-            error_message=None
-            if ok
-            else f"Счёт устарел, уже оплачен или недоступен. Проверьте {command}.",
+            error_message=None if ok else t("payment.invalid", command=command),
         )
 
     async def payment(self, message: Message):
@@ -460,9 +462,7 @@ class Access:
             return
         if status == "invalid":
             log.error("Не удалось сопоставить платёж. Нужна сверка с журналом Stars.")
-            await self.send(
-                uid, "Не удалось сопоставить платёж. Сохраните чек и обратитесь в /paysupport."
-            )
+            await self.send(uid, t("payment.unmatched"))
         elif status == "spin":
             await self.luck.paid(uid, p.telegram_payment_charge_id)
         elif status == "download":
@@ -470,14 +470,16 @@ class Access:
                 "SELECT id,refunded FROM charges WHERE charge=?", (p.telegram_payment_charge_id,)
             ).fetchone()
             if receipt["refunded"]:
-                await self.send(uid, "Оплата уже возвращена. Проверить остаток — /limits.")
+                await self.send(uid, t("payment.refunded"))
                 return
             await self.send(
                 uid,
-                f"Оплата №{receipt['id']} · {DOWNLOAD_PRICE} ⭐. Начислено +1 скачивание без срока действия.\n"
-                f"Купленных скачиваний в запасе — {self.store.balance(uid).credits}.\n"
-                "Пришлите ссылку или нажмите «Продолжить» под плейлистом.\n"
-                "Остаток — /limits. Помощь — /paysupport.",
+                t(
+                    "payment.download",
+                    id=receipt["id"],
+                    download_price=DOWNLOAD_PRICE,
+                    credits=self.store.balance(uid).credits,
+                ),
             )
         elif status == "paid":
             receipt = self.store.db.execute(
@@ -485,11 +487,14 @@ class Access:
             ).fetchone()
             await self.send(
                 uid,
-                f"Оплата №{receipt['id']} получена. Premium до {self.when(p.subscription_expiration_date)}. "
-                "Управление подпиской — /premium. Пришлите ссылку на ролик.",
+                t(
+                    "payment.premium",
+                    id=receipt["id"],
+                    expires=self.when(p.subscription_expiration_date),
+                ),
             )
         else:
-            await self.send(uid, "Возврат зарегистрирован. Текущий доступ — /limits.")
+            await self.send(uid, t("payment.refund"))
 
     async def stop(self, uid: int, number: int):
         row = self.store.active(uid)
@@ -502,12 +507,12 @@ class Access:
                 telegram_payment_charge_id=row["first_charge"] or row["charge"],
                 is_canceled=True,
             ):
-                await self.send(uid, "Telegram не подтвердил отмену. Обратитесь в /paysupport.")
+                await self.send(uid, t("premium.unconfirmed"))
                 return
         except TelegramAPIError:
             await self.send(
                 uid,
-                "Не удалось отключить продление. Проверьте подписки в Telegram или напишите в /paysupport.",
+                t("premium.stop_error"),
             )
             return
         self.store.stop(row["payload"])
@@ -516,27 +521,23 @@ class Access:
     async def refund(self, uid: int, number: int, confirmed: bool):
         row = self.store.receipt(number)
         if not row or row["refunded"]:
-            await self.send(uid, "Платёж не найден или уже возвращён.")
+            await self.send(uid, t("refund.missing"))
             return
         if not confirmed:
             if row["payload"].startswith("download_"):
                 credit = self.store.db.execute(
                     "SELECT spent FROM download_credits WHERE receipt=?", (number,)
                 ).fetchone()
-                effect = (
-                    "Скачивание уже использовано. Другие покупки и дневной лимит сохранятся."
-                    if credit and credit["spent"]
-                    else "Это скачивание будет удалено из запаса."
-                )
+                effect = t("refund.used") if credit and credit["spent"] else t("refund.credit")
             elif row["payload"].startswith("spin_"):
-                effect = "Бонус этой попытки перестанет учитываться в дневном лимите."
+                effect = t("refund.luck")
             else:
-                effect = "Оплаченный период будет аннулирован. Автопродление отключается отдельно."
+                effect = t("refund.premium")
             await self.send(
                 uid,
-                f"Вернуть {row['amount']} ⭐ за платёж №{number} пользователю {row['uid']}? {effect}",
-                ("Подтвердить возврат", f"adm:refund:{number}"),
-                ("Назад", "adm:home"),
+                t("refund.prompt", amount=row["amount"], number=number, uid=row["uid"], effect=effect),
+                (t("refund.confirm"), f"adm:refund:{number}"),
+                (t("button.back"), "adm:home"),
             )
             return
         try:
@@ -549,26 +550,24 @@ class Access:
             self.store.refund_row(row["payload"], row["charge"])
         await self.send(
             uid,
-            "Возврат подтверждён."
-            if ok
-            else "Нет подтверждения. Сверьте операцию в Telegram перед повтором.",
+            t("refund.success") if ok else t("refund.error"),
         )
 
     async def message(self, uid: int, text: str, cmd: str) -> bool:
         if cmd == "/admin" or cmd == "/refund":
             if uid not in self.admins:
-                await self.send(uid, "Эта команда доступна администратору.")
+                await self.send(uid, t("admin.only"))
             elif cmd == "/admin":
                 await self.panel(uid)
             elif m := re.fullmatch(r"/refund\s+(\d{1,18})", text):
                 await self.refund(uid, int(m[1]), False)
             else:
-                await self.send(uid, "Укажите номер платежа из чека бота, например /refund 17.")
+                await self.send(uid, t("refund.usage"))
         elif uid in self.admins and uid in self.pending and not text.startswith("/") and text:
             await self.edit(uid, text)
         elif cmd == "/cancel" and uid in self.pending:
             self.pending.pop(uid, None)
-            await self.send(uid, "Изменение отменено.")
+            await self.send(uid, t("admin.cancelled"))
         elif cmd == "/limits":
             await self.limits(uid)
         elif cmd == "/buy":
@@ -578,16 +577,14 @@ class Access:
         elif cmd == "/premium":
             await self.premium(uid)
         elif cmd == "/terms":
-            await self.send(uid, TERMS)
+            await self.send(uid, terms())
         elif cmd == "/privacy":
-            await self.send(uid, PRIVACY)
+            await self.send(uid, t("access.privacy"))
         elif cmd in {"/paysupport", "/support"}:
             name = self.store.settings()["contact"]
             await self.send(
                 uid,
-                f"Напишите {name}. Укажите номер оплаты из сообщения бота, дату и сумму. Не отправляйте пароли или коды."
-                if name
-                else "Контакт поддержки ещё не задан. Новые продажи закрыты.",
+                t("support.contact", name=name) if name else t("support.missing"),
             )
         else:
             return False
@@ -605,7 +602,7 @@ class Access:
             or (data.startswith("adm:") and uid not in self.admins)
             or (not self.permitted(uid) and not data.startswith("plan:stop:"))
         ):
-            await self.bot.answer_callback_query(cb.id, text="Нет доступа", show_alert=True)
+            await self.bot.answer_callback_query(cb.id, text=t("error.forbidden"), show_alert=True)
             return True
         with suppress(TelegramAPIError):
             await self.bot.answer_callback_query(cb.id)

@@ -9,30 +9,16 @@ from aiogram.exceptions import (
     TelegramNetworkError,
     TelegramUnauthorizedError,
 )
-from aiogram.types import BotCommand
 from aiogram.utils.token import TokenValidationError
 from dotenv import load_dotenv
 
 from .bot import VideoBot
+from .language import register_commands
 from .media import configure_limits
 from .runtime import api_settings, make_bot
-from .store import DOWNLOAD_PRICE, Store
+from .store import Store
 
 log = logging.getLogger(__name__)
-
-COMMANDS = [
-    BotCommand(command="start", description="Как скачать видео, плейлист или MP3"),
-    BotCommand(command="help", description="Форматы и ограничения"),
-    BotCommand(command="limits", description="Скачивания и бонусы на сегодня"),
-    BotCommand(command="buy", description=f"Купить одно скачивание за {DOWNLOAD_PRICE} ⭐"),
-    BotCommand(command="luck", description="Испытать удачу · выиграть от 1 до 3 скачиваний"),
-    BotCommand(command="premium", description="Управление подпиской за Stars"),
-    BotCommand(command="terms", description="Условия использования и подписки"),
-    BotCommand(command="paysupport", description="Помощь с оплатой и возвратом"),
-    BotCommand(command="privacy", description="Что хранит бот"),
-    BotCommand(command="cancel", description="Отменить запрос"),
-    BotCommand(command="id", description="Мой Telegram ID"),
-]
 
 
 def allowed_users(raw: str, field: str = "ALLOWED_USER_IDS") -> set[int]:
@@ -84,7 +70,7 @@ async def main() -> None:
                 "У бота уже настроен webhook. Для работы через polling используйте отдельного "
                 "бота или отключите прежний webhook."
             )
-        await bot.set_my_commands(COMMANDS)
+        await register_commands(bot)
         cleanup = asyncio.create_task(service.cleanup_loop())
         log.info(
             "Бот @%s запущен. Доступ — %s.",

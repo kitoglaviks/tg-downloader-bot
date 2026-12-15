@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import process
+from .chapters import Chapter, extract_chapters
+from .i18n import t
 from .links import video_url
 from .process import MediaError, ToolError, run
 from .progress import DOWNLOAD_TEMPLATE, Report, download_line, encode_line
@@ -34,12 +36,6 @@ def upload_timeout() -> int:
 
 VIDEO_SIZES = (1080, 720, 480, 360)
 MP3_RATES = (128, 192, 320)
-NO_SOUND = "В этом ролике нет доступной звуковой дорожки. Выберите MP4."
-TOO_LARGE = "Файл слишком большой для Telegram. Выберите качество ниже или ролик покороче."
-UNAVAILABLE = (
-    "Не удалось получить видео. Проверьте, что ссылка ведёт на открытый ролик "
-    "и он доступен без входа. Если всё верно, попробуйте позже."
-)
 
 
 @dataclass(frozen=True)
@@ -54,9 +50,9 @@ class Choice:
     @property
     def label(self) -> str:
         if self.kind == "p":
-            return f"📷 Скачать фото ({self.value})"
+            return t("choice.photos", value=self.value)
         if self.kind == "a":
-            return f"MP3 · {self.value} кбит/с"
+            return t("choice.audio", value=self.value)
         return f"MP4 · {self.value}p"
 
 
@@ -69,6 +65,7 @@ class Clip:
     has_audio: bool
     cached: bytes | None = None
     post: PhotoPost | None = None
+    chapters: tuple[Chapter, ...] = ()
 
     def choices(self) -> list[Choice]:
         if self.post:
@@ -139,30 +136,39 @@ def describe(url: str, payload: bytes) -> Clip:
     try:
         data = json.loads(payload)
     except (ValueError, UnicodeError):
-        raise MediaError(UNAVAILABLE) from None
+        raise MediaError(t("media.unavailable")) from None
     if not isinstance(data, dict) or data.get("_type", "video") != "video":
-        raise MediaError("Пришлите ссылку на одно видео.")
+        raise MediaError(t("media.single"))
     if data.get("is_live") or data.get("live_status") in {"is_live", "is_upcoming", "post_live"}:
-        raise MediaError("Эфир ещё не опубликован как запись. Пришлите ссылку после обработки.")
+        raise MediaError(t("media.live"))
     if data.get("availability") in {"private", "premium_only", "subscriber_only", "needs_auth"}:
-        raise MediaError(UNAVAILABLE)
+        raise MediaError(t("media.unavailable"))
     formats = [f for f in data.get("formats") or [data] if not f.get("has_drm")]
     video = [f for f in formats if f.get("vcodec") != "none" and f.get("ext") != "mhtml"]
     if not video:
         error = NoVideo if formats and all(f.get("vcodec") == "none" for f in formats) else MediaError
-        raise error("В публикации нет доступного видео. Пришлите ссылку на другой ролик.")
+        raise error(t("media.no_video"))
     audio = any(f.get("acodec") != "none" and f.get("ext") != "mhtml" for f in formats)
     sides = set()
     for item in video:
         dimensions = [int(number(item.get(k))) for k in ("height", "width")]
         if any(dimensions):
             sides.add(min(x for x in dimensions if x))
-    title = " ".join(str(data.get("title") or "Видео").split())[:160]
+    title = " ".join(str(data.get("title") or t("media.default_title")).split())[:160]
     # Keep a bounded, short-lived copy so the download normally needs no second extraction.
     cached = payload if len(payload) <= 1_500_000 else None
-    clip = Clip(url, title, number(data.get("duration")), tuple(sorted(sides)), audio, cached)
+    duration = number(data.get("duration"))
+    clip = Clip(
+        url,
+        title,
+        duration,
+        tuple(sorted(sides)),
+        audio,
+        cached=cached,
+        chapters=extract_chapters(data, duration),
+    )
     if not clip.choices():
-        raise MediaError("Ролик слишком длинный для отправки одним файлом. Выберите видео покороче.")
+        raise MediaError(t("media.too_long"))
     return clip
 
 
@@ -204,25 +210,18 @@ def ytdlp(*, playlist: bool = False) -> list[str]:
 def explain(error: ToolError) -> MediaError:
     detail = str(error).lower()
     if any(part in detail for part in ("larger than", "max-filesize", "file is too large")):
-        return MediaError(TOO_LARGE)
+        return MediaError(t("media.too_large"))
     if "requested format is not available" in detail:
-        return MediaError(
-            "Этот формат недоступен. Попробуйте другой вариант или пришлите ссылку заново."
-        )
+        return MediaError(t("media.format"))
     if "http error 429" in detail or "too many requests" in detail:
-        return RateLimited("Площадка временно ограничила запросы. Попробуйте позже.")
+        return RateLimited(t("media.rate_limit"))
     if "http error 403" in detail:
-        return MediaError(
-            "Площадка отклонила запрос с сервера бота (HTTP 403). "
-            "Проверьте доступ без входа или повторите позже."
-        )
+        return MediaError(t("media.forbidden"))
     if any(part in detail for part in ("sign in", "login required", "private video", "log in")):
-        return MediaError(
-            "Площадка требует входа. Бот работает только с открытыми роликами без авторизации."
-        )
+        return MediaError(t("media.login"))
     if "unsupported url" in detail or "no suitable extractor" in detail:
-        return MediaError("Откройте ролик в браузере и пришлите полную ссылку из адресной строки.")
-    return MediaError(UNAVAILABLE)
+        return MediaError(t("media.full_link"))
+    return MediaError(t("media.unavailable"))
 
 
 async def photo_clip(url: str) -> Clip:
@@ -232,7 +231,7 @@ async def photo_clip(url: str) -> Clip:
 
 async def inspect_link(url: str, folder: Path) -> Clip:
     if not url or video_url(url) != url:
-        raise MediaError("Пришлите прямую ссылку на ролик.")
+        raise MediaError(t("media.direct"))
     if short_url(url):
         url = await resolve(url)
     if "/photo/" in url:
@@ -302,16 +301,16 @@ async def download_photos(
     clip: Clip, choice: Choice, folder: Path, *, report: Report | None = None
 ) -> list[Path]:
     if not clip.post or choice.kind != "p" or choice not in clip.choices():
-        raise MediaError("Пришлите ссылку на фотопост TikTok.")
+        raise MediaError(t("media.photo_link"))
     return await fetch_images(clip.post, folder, report=report)
 
 
 async def download(clip: Clip, choice: Choice, folder: Path, *, report: Report | None = None) -> Path:
     if choice not in clip.choices() or video_url(clip.url) != clip.url:
-        raise MediaError("Выберите доступный вариант из меню.")
+        raise MediaError(t("media.choose"))
     if clip.post:
         if choice.kind != "a":
-            raise MediaError("Выберите вариант MP3.")
+            raise MediaError(t("media.choose_audio"))
         return await download_sound(clip.post, folder, report=report)
     if clip.cached:
         (folder / "clip.json").write_bytes(clip.cached)
@@ -333,9 +332,7 @@ async def download(clip: Clip, choice: Choice, folder: Path, *, report: Report |
         and not p.is_symlink()
     ]
     if len(matches) != 1:
-        raise MediaError(
-            "Не удалось скачать исходный файл. Он может быть слишком большим. Попробуйте качество ниже."
-        )
+        raise MediaError(t("media.source"))
     return matches[0]
 
 
@@ -397,7 +394,7 @@ async def probe(path: Path) -> Streams:
     try:
         result = json.loads(await run(args, path.parent, 25))
     except (ToolError, ValueError):
-        raise MediaError("Не удалось прочитать файл. Попробуйте другой вариант.") from None
+        raise MediaError(t("media.read")) from None
     streams = result.get("streams", [])
     audio = next((s for s in streams if s["codec_type"] == "audio"), None)
     video = next(
@@ -412,7 +409,7 @@ async def probe(path: Path) -> Streams:
         (number(s.get("duration")) for s in streams), default=0
     )
     if not duration:
-        raise MediaError("Не удалось определить длительность видео.")
+        raise MediaError(t("media.duration"))
     meta = video or {}
     width, height = meta.get("width", 0), meta.get("height", 0)
     rotation = next((int(d["rotation"]) for d in meta.get("side_data_list", []) if "rotation" in d), 0)
@@ -442,10 +439,10 @@ def scaled(width: int, height: int, edge: int) -> tuple[int, int]:
 
 def video_options(info: Streams, target: int, size: int, *, force_encode: bool = False) -> list[str]:
     if not info.video or min(info.width, info.height) < 2:
-        raise MediaError("Не удалось найти видеодорожку. Попробуйте MP3.")
+        raise MediaError(t("media.track"))
     width, height = scaled(info.width, info.height, target)
     if width * height > 9_000_000:
-        raise MediaError("Нестандартные пропорции кадра. Выберите разрешение ниже.")
+        raise MediaError(t("media.aspect"))
     args = ["-map", "0:V:0", "-map", "0:a:0?", "-movflags", "+faststart"]
     rate, audio_rate = bitrate_budget(info.duration, bool(info.audio))
     copy_audio = not info.audio or info.audio["codec_name"] == "aac"
@@ -463,7 +460,7 @@ def video_options(info: Streams, target: int, size: int, *, force_encode: bool =
             return args + ["-c", "copy"]
         return args + ["-c:v", "copy", "-c:a", "aac", "-ac", "2", "-b:a", f"{audio_rate}k"]
     if rate < min_rate(target):
-        raise MediaError(TOO_LARGE)
+        raise MediaError(t("media.too_large"))
     rate = min(rate, 8000)
     args.extend(
         [
@@ -523,9 +520,9 @@ async def convert(source: Path, choice: Choice, *, report: Report | None = None)
     options = []
     if choice.kind == "a":
         if not info.audio:
-            raise MediaError(NO_SOUND)
+            raise MediaError(t("media.no_audio"))
         if not fits_audio(choice.value, info.duration):
-            raise MediaError(TOO_LARGE)
+            raise MediaError(t("media.too_large"))
         target = source.with_name("result.mp3")
         args.extend(
             [
@@ -560,16 +557,16 @@ async def convert(source: Path, choice: Choice, *, report: Report | None = None)
                 break
         except ToolError:
             if attempt or "copy" not in options:
-                raise MediaError("Не удалось преобразовать файл. Попробуйте другой формат.") from None
+                raise MediaError(t("media.convert")) from None
         if attempt or "copy" not in options:
-            raise MediaError(TOO_LARGE)
+            raise MediaError(t("media.too_large"))
         # If copying a stream fails or overshoots, retry once with full encoding.
         options = video_options(info, choice.value, size, force_encode=True)
     if target.stat().st_size > UPLOAD_LIMIT:
-        raise MediaError(TOO_LARGE)
+        raise MediaError(t("media.too_large"))
     final = await probe(target)
     if choice.kind == "a" and not final.audio:
-        raise MediaError(NO_SOUND)
+        raise MediaError(t("media.no_audio"))
     if choice.kind == "v" and not final.video:
-        raise MediaError("В готовом файле нет видео. Попробуйте другое качество.")
+        raise MediaError(t("media.missing"))
     return Output(target, max(1, round(final.duration)), final.width, final.height, not final.audio)

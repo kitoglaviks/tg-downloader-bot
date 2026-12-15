@@ -12,12 +12,13 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.methods import GetChatMember
 from aiogram.types import SuccessfulPayment
 
-from tests.test_bot import CLIP, URL, USER, message_data
 from videobot import media
-from videobot.bot import Job, SentFile, VideoBot, menu_text
+from videobot.bot import FileCaption, Job, SentFile, VideoBot, menu_text
 from videobot.media import Choice, MediaError
 from videobot.runtime import api_settings, make_bot
 from videobot.store import PERIOD, Store
+
+from .test_bot import CLIP, URL, USER, message_data
 
 ADMIN = 9567
 
@@ -163,7 +164,9 @@ class AccessTests(TelegramFixture, unittest.IsolatedAsyncioTestCase):
             await self.msg(URL, ADMIN)
             job = self.svc.jobs[ADMIN]
             await job.task
-        self.svc.files[(ADMIN, URL, Choice("v", 720))] = SentFile("cached", "ok", time.monotonic() + 999)
+        self.svc.files[(ADMIN, URL, Choice("v", 720))] = SentFile(
+            "cached", FileCaption("ok", 1, "1280×720"), time.monotonic() + 999
+        )
         for _ in range(10):
             await self.cb(f"{job.key}:v720", ADMIN)
             await job.task
@@ -283,7 +286,9 @@ class AccessTests(TelegramFixture, unittest.IsolatedAsyncioTestCase):
             await self.cb(f"{job.key}:v720")
             await job.task
         self.assertEqual(self.s.balance(USER).used, 0)
-        self.svc.files[(USER, URL, Choice("v", 720))] = SentFile("cached", "ok", time.monotonic() + 999)
+        self.svc.files[(USER, URL, Choice("v", 720))] = SentFile(
+            "cached", FileCaption("ok", 1, "1280×720"), time.monotonic() + 999
+        )
         for _ in range(6):
             await self.cb(f"{job.key}:v720")
             await job.task

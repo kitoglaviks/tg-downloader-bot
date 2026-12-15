@@ -8,6 +8,8 @@ from pathlib import Path
 from aiogram.exceptions import TelegramAPIError, TelegramRetryAfter
 from aiogram.types import FSInputFile
 
+from .i18n import megabytes, t
+
 Report = Callable[[str], None]
 DOWNLOAD_TEMPLATE = (
     "download:dl|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|"
@@ -27,7 +29,7 @@ def fraction(done: int, total: int, *, complete: bool = False) -> str:
 
 
 def byte_count(done: int, total: int = 0, *, estimate: bool = False, complete: bool = False) -> str:
-    size = f"{done / 1e6:.1f} МБ".replace(".", ",")
+    size = megabytes(done, 1)
     if total <= 0 and not complete:
         return size
     return (
@@ -48,9 +50,15 @@ def download_line(line: bytes, report: Report) -> None:
         return
     done, total, estimate, number, count = map(_integer, parts[1:6])
     finished = parts[8] == b"finished"
-    track = "Звук · " if parts[6] == b"none" else "Видео · " if parts[7] == b"none" else ""
+    track = (
+        t("progress.audio")
+        if parts[6] == b"none"
+        else t("progress.video")
+        if parts[7] == b"none"
+        else ""
+    )
     if not (total or estimate) and count and not finished:
-        report(track + fraction(number, count) + f" · фрагменты {number}/{count}")
+        report(track + fraction(number, count) + t("progress.fragments", number=number, count=count))
     else:
         report(track + byte_count(done, total or estimate, estimate=not total, complete=finished))
 

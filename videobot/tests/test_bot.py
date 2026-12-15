@@ -7,7 +7,8 @@ from unittest.mock import AsyncMock, patch
 from aiogram import Bot
 
 from videobot.__main__ import allowed_users
-from videobot.bot import BAD_LINK, BUSY, DENIED, EXPIRED, MENU_LIFETIME, VideoBot
+from videobot.bot import MENU_LIFETIME, VideoBot
+from videobot.i18n import t
 from videobot.media import Clip, MediaError, Output
 
 USER = 12345
@@ -89,10 +90,10 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         await self.message("/start")
         self.assertIn("MP3", self.bot.send_message.call_args.args[1])
         await self.message("https://unknown.example/img")
-        self.bot.send_message.assert_awaited_with(USER, BAD_LINK)
+        self.bot.send_message.assert_awaited_with(USER, t("error.link"))
         self.service.allowed = {999}
         await self.message()
-        self.bot.send_message.assert_awaited_with(USER, DENIED)
+        self.bot.send_message.assert_awaited_with(USER, t("error.denied"))
         await self.message("/id")
         self.assertIn(str(USER), self.bot.send_message.call_args.args[1])
         self.inspect.assert_not_awaited()
@@ -105,11 +106,15 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             ("wrong", "a192", USER),
         ]:
             await self.callback(key, option, user)
-            self.bot.answer_callback_query.assert_awaited_with("cb123", text=EXPIRED, show_alert=True)
+            self.bot.answer_callback_query.assert_awaited_with(
+                "cb123", text=t("error.expired"), show_alert=True
+            )
         job.updated -= MENU_LIFETIME + 1
         await self.callback(job.key, "v720")
         self.assertNotIn(USER, self.service.jobs)
-        self.bot.answer_callback_query.assert_awaited_with("cb123", text=EXPIRED, show_alert=True)
+        self.bot.answer_callback_query.assert_awaited_with(
+            "cb123", text=t("error.expired"), show_alert=True
+        )
 
     async def test_both_uploads_and_cleanup(self):
         folders = []
@@ -174,7 +179,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             await self.callback(job.key, "v1080")
             await asyncio.wait_for(started.wait(), 2)
             await self.callback(job.key, "v1080")
-            self.bot.answer_callback_query.assert_awaited_with("cb123", text=BUSY)
+            self.bot.answer_callback_query.assert_awaited_with("cb123", text=t("error.busy"))
             await self.message("/cancel")
             self.assertTrue(job.task.cancelled())
             self.assertNotIn(USER, self.service.jobs)
@@ -283,13 +288,3 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
                 release.set()
                 await asyncio.gather(*tasks)
             self.assertEqual(started, [720, 360])
-
-    async def test_avatar_upload_offline(self):
-        from videobot.avatar import install
-
-        self.bot.set_my_profile_photo = AsyncMock(return_value=True)
-        self.assertTrue(await install(self.bot))
-        photo = self.bot.set_my_profile_photo.call_args.kwargs["photo"].photo
-        self.assertEqual(photo.filename, "avatar.jpg")
-        self.assertTrue(photo.data.startswith(b"\xff\xd8"))
-        self.assertTrue(photo.data.endswith(b"\xff\xd9"))
