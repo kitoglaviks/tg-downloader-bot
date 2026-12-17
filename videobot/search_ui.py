@@ -1,4 +1,4 @@
-"""Private search menus and shareable YouTube cards for Telegram inline mode."""
+"""Private search menus and direct audio results for Telegram inline mode."""
 
 import asyncio
 import secrets
@@ -8,18 +8,16 @@ from contextlib import suppress
 from dataclasses import dataclass
 
 from aiogram import Bot
-from aiogram.exceptions import TelegramAPIError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import (
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InlineQuery,
-    InlineQueryResultArticle,
     InlineQueryResultsButton,
-    InputTextMessageContent,
-    LinkPreviewOptions,
 )
 
 from .i18n import t
+from .inline_audio import InlineAudio, stale_id
 from .process import MediaError
 from .search import CACHE_SIZE, CACHE_TTL, Hit, Query, Search, query_from_text
 
@@ -64,31 +62,9 @@ class SearchMenu:
         return "\n\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def article(item: Hit, music: bool, username: str) -> InlineQueryResultArticle:
-    # Only public video IDs leave the bot. Downloads always run as the person opening the link.
-    formats = [("a", "🎧 MP3"), ("v", "🎬 MP4")]
-    if not music:
-        formats.reverse()
-    buttons = [
-        InlineKeyboardButton(text=label, url=f"https://t.me/{username}?start=yt_{kind}_{item.video_id}")
-        for kind, label in formats
-    ]
-    text = "\n".join(filter(None, (item.title, item.details, item.url)))
-    return InlineQueryResultArticle(
-        id=("a_" if music else "v_") + item.video_id,
-        title=item.title,
-        description=item.details or ("YouTube Music" if music else "YouTube"),
-        thumbnail_url=f"https://i.ytimg.com/vi/{item.video_id}/mqdefault.jpg",
-        input_message_content=InputTextMessageContent(
-            message_text=text,
-            link_preview_options=LinkPreviewOptions(is_disabled=True),
-        ),
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[buttons]),
-    )
-
-
 class InlineSearch:
-    def __init__(self, bot: Bot, search: Search):
+    def __init__(self, bot: Bot, search: Search, audio: InlineAudio):
+        self.audio = audio
         self.bot = bot
         self.search = search
         self.username = ""
@@ -96,6 +72,7 @@ class InlineSearch:
         self._private: OrderedDict[str, tuple[int, float, Query]] = OrderedDict()
 
     def prune(self):
+        self.audio.prune()
         now = time.monotonic()
         while self._private and next(iter(self._private.values()))[1] <= now:
             self._private.popitem(last=False)
@@ -136,13 +113,15 @@ class InlineSearch:
         button = None
         query = query_from_text(request.query)
         if permitted and not request.offset:
-            if not query:
+            if not self.audio.store.balance(uid).allowed:
+                button = InlineQueryResultsButton(text=t("inline.balance"), start_parameter="limits")
+            elif not query:
                 button = InlineQueryResultsButton(text=t("search.inline_hint"), start_parameter="search")
             else:
                 task = self._running[uid] = asyncio.create_task(self._lookup(query))
                 try:
                     items = await task
-                    results = [article(item, query.music, self.username) for item in items]
+                    results = self.audio.results(uid, items)
                     label = t("search.private" if items else "search.no_inline")
                     button = InlineQueryResultsButton(text=label, start_parameter=self._save(uid, query))
                 except asyncio.CancelledError:
@@ -155,14 +134,25 @@ class InlineSearch:
                 finally:
                     if self._running.get(uid) is task:
                         del self._running[uid]
-        # Telegram may already have expired a query when the user types another letter.
-        with suppress(TelegramAPIError):
+
+        async def send():
             await self.bot.answer_inline_query(
                 request.id,
                 results=results,
                 button=button,
                 is_personal=True,
-                cache_time=20 if results else 0,
+                cache_time=0,
                 next_offset="",
                 request_timeout=3,
             )
+
+        # A stale file_id can cause Telegram to reject an entire result list.
+        with suppress(TelegramAPIError):
+            try:
+                await send()
+            except TelegramBadRequest as exc:
+                if not any(r.type == "audio" for r in results) or not stale_id(exc):
+                    raise
+                self.audio.forget_results(results)
+                results = self.audio.results(uid, items)
+                await send()

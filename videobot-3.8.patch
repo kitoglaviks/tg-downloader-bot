@@ -1,0 +1,1286 @@
+diff --git a/README.md b/README.md
+index 0051b57..445db77 100644
+--- a/README.md
++++ b/README.md
+@@ -15,9 +15,13 @@ Five downloads per day are free. Check your balance with `/limits` or try `/luck
+ | Videos | `Big Buck Bunny` or `/search Big Buck Bunny` | `@YourBot Big Buck Bunny` |
+ | Songs | `/music Mozart Lacrimosa` | `@YourBot music Mozart Lacrimosa` |
+ 
+-Enable inline mode once with `/setinline` in [BotFather](https://t.me/BotFather). Select your bot and enter a prompt such as `Search YouTube or type music and a song title`. Replace `@YourBot` with its username. No YouTube API key is required.
++Selecting either type of inline result sends playable audio to the current chat. Use the private button above the list for MP4 or manual quality selection. Only a successful delivery counts against the sender's balance.
+ 
+-Selecting a result in another chat shares a YouTube card. Its MP3 and MP4 buttons open quality selection in private. To keep the result private, use the button above the list. Only a successful file delivery counts toward the recipient's quota.
++1. Enable `/setinline` in [BotFather](https://t.me/BotFather) and set a prompt such as `Search YouTube for audio`.
++2. Set `/setinlinefeedback` to **100%** for automatic delivery. If feedback is missing, the sender can tap the button on the loading message.
++3. By default, each user should start the bot privately once. To support first-time users, set `INLINE_CACHE_CHAT_ID` to a dedicated private channel ID such as `-1001234567890`. Use a channel without a discussion group and give the bot permission to post and delete messages.
++
++On first use the bot prepares only the selected track. It preserves compatible AAC and MP3 streams when they fit, otherwise it encodes MP3 at the highest fitting preset (320, 192 or 128 kbps). Telegram requires an existing file ID to replace the loading message with a player. The bot silently uploads to the configured channel or the sender's private chat, then attempts to delete that temporary message. SQLite caches up to 2,000 Telegram file IDs for seven days. No external file server or YouTube API key is required.
+ 
+ ## Kubernetes
+ 
+diff --git a/videobot/__main__.py b/videobot/__main__.py
+index 7b5deaa..1cb2b7c 100644
+--- a/videobot/__main__.py
++++ b/videobot/__main__.py
+@@ -33,11 +33,23 @@ def allowed_users(raw: str, field: str = "ALLOWED_USER_IDS") -> set[int]:
+         raise SystemExit(f"Укажите числовые {field} через запятую либо оставьте поле пустым.") from None
+ 
+ 
++def cache_channel(raw: str) -> int | None:
++    raw = raw.strip()
++    if not raw:
++        return None
++    if not raw.startswith("-100") or not raw[4:].isascii() or not raw[4:].isdigit() or len(raw) > 17:
++        raise SystemExit(
++            "INLINE_CACHE_CHAT_ID must be a private Telegram channel ID starting with -100."
++        )
++    return int(raw)
++
++
+ async def main() -> None:
+     load_dotenv(Path(__file__).resolve().parents[1] / ".env")
+     token = os.getenv("BOT_TOKEN", "").strip()
+     allowed = allowed_users(os.getenv("ALLOWED_USER_IDS", ""))
+     admins = allowed_users(os.getenv("ADMIN_IDS", ""), "ADMIN_IDS")
++    cache_chat = cache_channel(os.getenv("INLINE_CACHE_CHAT_ID", ""))
+     base, megabytes = api_settings()
+     configure_limits(megabytes)
+     if not token or token == "PASTE_TOKEN_HERE":
+@@ -53,7 +65,7 @@ async def main() -> None:
+     store = Store(
+         os.getenv("DB_PATH") or "data/bot.sqlite3", os.getenv("BOT_TIMEZONE") or "Europe/Moscow"
+     )
+-    service = VideoBot(bot, allowed, store=store, admins=admins)
++    service = VideoBot(bot, allowed, store=store, admins=admins, cache_chat=cache_chat)
+     bot.session.middleware.register(service.access.persist_receipts)
+     cleanup = None
+     try:
+@@ -70,6 +82,17 @@ async def main() -> None:
+                 "У бота уже настроен webhook. Для работы через polling используйте отдельного "
+                 "бота или отключите прежний webhook."
+             )
++        if cache_chat:
++            channel = await bot.get_chat(cache_chat)
++            if (
++                channel.type != "channel"
++                or channel.username
++                or channel.active_usernames
++                or channel.linked_chat_id
++            ):
++                raise SystemExit(
++                    "Use a private channel without a discussion group for INLINE_CACHE_CHAT_ID."
++                )
+         service.inline.username = me.username
+         await register_commands(bot)
+         cleanup = asyncio.create_task(service.cleanup_loop())
+@@ -80,7 +103,13 @@ async def main() -> None:
+         )
+         await service.dispatcher().start_polling(
+             bot,
+-            allowed_updates=["message", "callback_query", "pre_checkout_query", "inline_query"],
++            allowed_updates=[
++                "message",
++                "callback_query",
++                "pre_checkout_query",
++                "inline_query",
++                "chosen_inline_result",
++            ],
+             close_bot_session=False,
+             tasks_concurrency_limit=32,
+             tasks_shutdown_timeout=5,
+diff --git a/videobot/bot.py b/videobot/bot.py
+index bcf32de..335009d 100644
+--- a/videobot/bot.py
++++ b/videobot/bot.py
+@@ -19,6 +19,7 @@ from aiogram.exceptions import (
+ )
+ from aiogram.types import (
+     CallbackQuery,
++    ChosenInlineResult,
+     InlineKeyboardButton,
+     InlineKeyboardMarkup,
+     InlineQuery,
+@@ -32,6 +33,7 @@ from . import media as formats
+ from .access import Access
+ from .chapters import Chapter, with_chapters
+ from .i18n import megabytes, t
++from .inline_audio import PREFIX, InlineAudio
+ from .language import Language
+ from .links import PLAYLIST_BASE, playlist_url, video_url
+ from .media import (
+@@ -205,12 +207,12 @@ class VideoBot:
+         *,
+         store: Store | None = None,
+         admins: set[int] | None = None,
++        cache_chat: int | None = None,
+     ):
+         self.bot = bot
+         self.store = store or Store()
+         self.language = Language(bot, self.store)
+         self.search = Search()
+-        self.inline = InlineSearch(bot, self.search)
+         self.access = Access(bot, self.store, admins or set(), allowed)
+         self.heartbeat = os.getenv("HEARTBEAT_PATH")
+         self.jobs: dict[int, Job] = {}
+@@ -218,6 +220,10 @@ class VideoBot:
+         self.fetches = asyncio.Semaphore(workers)
+         self.workspaces = asyncio.Semaphore(1 if formats.UPLOAD_LIMIT > 380_000_000 else workers)
+         self.encoder = asyncio.Semaphore(1)
++        self.audio = InlineAudio(
++            bot, self.store, cache_chat, self.fetches, self.workspaces, self.encoder
++        )
++        self.inline = InlineSearch(bot, self.search, self.audio)
+         self.files: OrderedDict[tuple[int, str, Choice], SentFile] = OrderedDict()
+ 
+     @property
+@@ -234,12 +240,29 @@ class VideoBot:
+         dp.message.register(self.message)
+         dp.callback_query.register(self.callback)
+         dp.inline_query.register(self.inline_query)
++        dp.chosen_inline_result.register(self.chosen_inline_result)
+         dp.pre_checkout_query.register(self.access.checkout)
+         return dp
+ 
+     async def inline_query(self, query: InlineQuery) -> None:
+         await self.inline.answer(query, self.access.permitted(query.from_user.id))
+ 
++    async def chosen_inline_result(self, chosen: ChosenInlineResult) -> None:
++        if chosen.result_id.startswith(PREFIX):
++            await self.select_audio(chosen.from_user.id, chosen.result_id, chosen.inline_message_id)
++
++    async def select_audio(self, user: int, token: str, message: str | None, *, manual=False) -> str:
++        private = self.jobs.get(user)
++        return await self.audio.select(
++            user,
++            token,
++            message,
++            manual=manual,
++            permitted=self.access.permitted(user),
++            busy=bool(private and private.busy),
++            full=self.full(),
++        )
++
+     def prune(self) -> None:
+         self.search.prune()
+         self.inline.prune()
+@@ -264,6 +287,7 @@ class VideoBot:
+ 
+     async def close(self) -> None:
+         tasks = [j.task for j in self.jobs.values() if j.busy]
++        tasks.extend(self.audio.active.values())
+         for task in tasks:
+             task.cancel()
+         await asyncio.gather(*tasks, return_exceptions=True)
+@@ -274,7 +298,7 @@ class VideoBot:
+         self.store.close()
+ 
+     def full(self) -> bool:
+-        return sum(j.busy for j in self.jobs.values()) >= MAX_JOBS
++        return len(self.audio.active) + sum(j.busy for j in self.jobs.values()) >= MAX_JOBS
+ 
+     async def status(self, job: Job, text: str, markup: InlineKeyboardMarkup | None = None) -> None:
+         if job.message_id:
+@@ -339,7 +363,9 @@ class VideoBot:
+         parts = text.split(maxsplit=1)
+         arg = parts[1] if len(parts) == 2 else ""
+         start = arg if command == "/start" else ""
+-        if command in {"/start", "/help"} and not (
++        if start == "limits":
++            await self.access.limits(user)
++        elif command in {"/start", "/help"} and not (
+             start == "search" or start.startswith(("yt_", "find_"))
+         ):
+             account = (
+@@ -351,11 +377,15 @@ class VideoBot:
+                 user, t("help.main", account=account, username=self.inline.username or "botname")
+             )
+         elif command == "/cancel":
+-            if job:
++            if task := self.audio.active.get(user):
++                task.cancel()
++                await asyncio.gather(task, return_exceptions=True)
++                await self.bot.send_message(user, t("inline.cancelled"))
++            elif job:
+                 await self.cancel(job)
+             else:
+                 await self.bot.send_message(user, t("status.idle"))
+-        elif job and job.busy:
++        elif user in self.audio.active or (job and job.busy):
+             await self.bot.send_message(user, t("error.busy"))
+         else:
+             url = ""
+@@ -448,6 +478,12 @@ class VideoBot:
+         await self.bot.answer_callback_query(callback.id)
+ 
+     async def callback(self, callback: CallbackQuery) -> None:
++        if (callback.data or "").startswith(PREFIX):
++            reply = await self.select_audio(
++                callback.from_user.id, callback.data, callback.inline_message_id, manual=True
++            )
++            await self.bot.answer_callback_query(callback.id, text=reply or None)
++            return
+         if (callback.data or "").startswith("language:"):
+             await self.language.callback(callback)
+             return
+@@ -471,7 +507,7 @@ class VideoBot:
+             await self.cancel(job)
+             await self.bot.answer_callback_query(callback.id)
+             return
+-        if job.busy:
++        if job.busy or user in self.audio.active:
+             await self.bot.answer_callback_query(callback.id, text=t("error.busy"))
+             return
+         if job.search and (not job.url or code == "back"):
+diff --git a/videobot/inline_audio.py b/videobot/inline_audio.py
+new file mode 100644
+index 0000000..cc34c69
+--- /dev/null
++++ b/videobot/inline_audio.py
+@@ -0,0 +1,270 @@
++"""One-tap audio in the chat where an inline result was selected."""
++
++import asyncio
++import hashlib
++import logging
++import secrets
++import time
++from collections import OrderedDict
++from contextlib import asynccontextmanager, suppress
++from dataclasses import dataclass
++from pathlib import Path
++from tempfile import TemporaryDirectory
++from weakref import WeakValueDictionary
++
++from aiogram import Bot
++from aiogram.exceptions import (
++    TelegramAPIError,
++    TelegramBadRequest,
++    TelegramForbiddenError,
++    TelegramRetryAfter,
++)
++from aiogram.types import (
++    FSInputFile,
++    InlineKeyboardButton,
++    InlineKeyboardMarkup,
++    InlineQueryResultArticle,
++    InlineQueryResultCachedAudio,
++    InputMediaAudio,
++    InputTextMessageContent,
++    LinkPreviewOptions,
++)
++
++from . import media
++from .i18n import t
++from .process import MediaError
++from .search import Hit
++from .store import Store
++
++log = logging.getLogger(__name__)
++PICK_TTL = 600
++MAX_PICKS = 2048
++PREFIX = "audio_"
++
++
++@dataclass(frozen=True)
++class Pick:
++    owner: int
++    hit: Hit
++    expires: float
++    ready: bool
++
++
++def stale_id(error: TelegramBadRequest) -> bool:
++    return any(
++        s in error.message.lower()
++        for s in (
++            "file identifier",
++            "file_id",
++            "file reference",
++            "file_reference",
++            "file not found",
++            "wrong remote file",
++            "invalid file",
++            "file is unavailable",
++        )
++    )
++
++
++class InlineAudio:
++    def __init__(
++        self,
++        bot: Bot,
++        store: Store,
++        cache_chat: int | None,
++        fetches: asyncio.Semaphore,
++        workspaces: asyncio.Semaphore,
++        encoder: asyncio.Semaphore,
++    ):
++        self.bot = bot
++        self.store = store
++        self.cache_chat = cache_chat
++        self.fetches = fetches
++        self.workspaces = workspaces
++        self.encoder = encoder
++        self.picks: OrderedDict[str, Pick] = OrderedDict()
++        self.active: dict[int, asyncio.Task] = {}
++        self.locks: WeakValueDictionary[bytes, asyncio.Lock] = WeakValueDictionary()
++
++    def key(self, hit: Hit) -> bytes:
++        # Bot API file IDs are scoped to a bot. A larger limit may allow a better encode.
++        return hashlib.sha256(f"{self.bot.id}:{hit.video_id}:{media.UPLOAD_LIMIT}".encode()).digest()
++
++    def prune(self):
++        now = time.monotonic()
++        while self.picks and next(iter(self.picks.values())).expires <= now:
++            self.picks.popitem(last=False)
++
++    def results(self, uid: int, items: tuple[Hit, ...]):
++        self.prune()
++        balance = self.store.balance(uid)
++        if not balance.allowed:
++            return []
++        results = []
++        for hit in items:
++            # A native cached result is delivered before the bot is notified.
++            # Metered users need an atomic quota check on selection, even for warm files.
++            file_id = self.store.audio_file(self.key(hit)) if balance.unlimited else None
++            token = PREFIX + secrets.token_urlsafe(16)
++            self.picks[token] = Pick(uid, hit, time.monotonic() + PICK_TTL, bool(file_id))
++            if len(self.picks) > MAX_PICKS:
++                self.picks.popitem(last=False)
++            if file_id:
++                results.append(InlineQueryResultCachedAudio(id=token, audio_file_id=file_id))
++                continue
++            # Telegram supplies inline_message_id only when the result has a keyboard.
++            # This also lets the sender recover if feedback is delayed or turned off.
++            button = InlineKeyboardButton(text=t("inline.request"), callback_data=token)
++            results.append(
++                InlineQueryResultArticle(
++                    id=token,
++                    title=hit.title,
++                    description=hit.details or "YouTube",
++                    thumbnail_url=f"https://i.ytimg.com/vi/{hit.video_id}/mqdefault.jpg",
++                    input_message_content=InputTextMessageContent(
++                        message_text=t("inline.loading", title=hit.title),
++                        link_preview_options=LinkPreviewOptions(is_disabled=True),
++                    ),
++                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]),
++                )
++            )
++        return results
++
++    def forget_results(self, results):
++        for result in results:
++            pick = self.picks.pop(result.id, None)
++            if pick and pick.ready:
++                self.store.cache_audio(self.key(pick.hit), None)
++
++    async def notice(self, message: str, text: str):
++        with suppress(TelegramAPIError):
++            await self.bot.edit_message_text(inline_message_id=message, text=text, reply_markup=None)
++
++    async def select(
++        self,
++        uid: int,
++        token: str,
++        message: str | None,
++        *,
++        permitted: bool,
++        busy: bool,
++        full: bool,
++        manual: bool = False,
++    ) -> str:
++        self.prune()
++        pick = self.picks.get(token)
++        if manual and not pick and uid in self.active:
++            return t("inline.started")
++        if not pick or pick.owner != uid or not permitted:
++            return t("error.expired")
++        if pick.ready:
++            if not manual:
++                self.picks.pop(token)
++                balance = self.store.balance(uid)
++                if balance.unlimited:
++                    self.store.delivered(uid, balance)
++            return ""
++        if not message:
++            return t("error.expired")
++        # No await between checking the pick, consuming it and reserving the user's slot.
++        self.picks.pop(token)
++        error = ""
++        if not self.store.balance(uid).allowed:
++            error = t("inline.limit")
++        elif uid in self.active or busy:
++            error = t("inline.busy")
++        elif full:
++            error = t("error.overload")
++        if error:
++            await self.notice(message, error)
++            return error
++        task = asyncio.create_task(self._deliver(uid, message, pick.hit))
++        self.active[uid] = task
++
++        def done(finished):
++            if self.active.get(uid) is finished:
++                del self.active[uid]
++
++        task.add_done_callback(done)
++        return t("inline.started")
++
++    async def _replace(self, uid: int, message: str, file_id: str):
++        balance = self.store.balance(uid)
++        if not balance.allowed:
++            raise MediaError(t("inline.limit"))
++        result = await self.bot.edit_message_media(
++            inline_message_id=message,
++            media=InputMediaAudio(media=file_id),
++            reply_markup=None,
++        )
++        if not result:
++            raise MediaError(t("inline.failed"))
++        self.store.delivered(uid, balance)
++
++    @asynccontextmanager
++    async def _stage(self, uid: int, hit: Hit, output: media.Output):
++        # Telegram cannot accept multipart bytes in an inline edit. Upload privately first.
++        target = self.cache_chat or uid
++        try:
++            sent = await self.bot.send_audio(
++                chat_id=target,
++                audio=FSInputFile(output.path, filename=hit.video_id + output.path.suffix),
++                title=hit.title[:64],
++                performer=hit.author[:64] or None,
++                duration=output.duration,
++                disable_notification=True,
++                request_timeout=media.upload_timeout(),
++            )
++        except (TelegramForbiddenError, TelegramBadRequest) as exc:
++            if not self.cache_chat and (
++                isinstance(exc, TelegramForbiddenError) or "chat not found" in exc.message.lower()
++            ):
++                raise MediaError(t("inline.start")) from None
++            raise
++        try:
++            if not sent.audio or not sent.audio.file_id:
++                raise MediaError(t("inline.failed"))
++            yield sent.audio.file_id
++        finally:
++            # Only the temporary message sent by this call, never the inline result.
++            try:
++                await self.bot.delete_message(chat_id=target, message_id=sent.message_id)
++            except TelegramAPIError as exc:
++                log.warning("Temporary audio cleanup failed (%s)", type(exc).__name__)
++
++    async def _deliver(self, uid: int, message: str, hit: Hit):
++        key = self.key(hit)
++        lock = self.locks.setdefault(key, asyncio.Lock())
++        try:
++            async with lock:
++                if cached := self.store.audio_file(key):
++                    try:
++                        await self._replace(uid, message, cached)
++                        return
++                    except TelegramBadRequest as exc:
++                        if not stale_id(exc):
++                            raise
++                        self.store.cache_audio(key, None)
++                async with self.workspaces:
++                    with TemporaryDirectory(prefix="videobot-") as temp:
++                        folder = Path(temp)
++                        async with self.fetches:
++                            clip = await media.inspect_link(hit.url, folder)
++                            choice = media.best_audio_choice(clip)
++                            source = await media.download(clip, choice, folder)
++                        async with self.encoder:
++                            output = await media.inline_audio_file(source)
++                        async with self._stage(uid, hit, output) as file_id:
++                            await self._replace(uid, message, file_id)
++                            self.store.cache_audio(key, file_id)
++        except asyncio.CancelledError:
++            await self.notice(message, t("inline.cancelled"))
++            raise
++        except MediaError as exc:
++            await self.notice(message, str(exc))
++        except TelegramRetryAfter as exc:
++            await self.notice(message, t("error.wait", retry_after=exc.retry_after))
++        except Exception as exc:  # noqa: BLE001 - background task boundary
++            # Do not log the search query, chat, bot token or temporary media URLs.
++            log.warning("Inline audio delivery failed (%s)", type(exc).__name__)
++            await self.notice(message, t("inline.failed"))
+diff --git a/videobot/locales/en.json b/videobot/locales/en.json
+index a15ca6e..04c3e87 100644
+--- a/videobot/locales/en.json
++++ b/videobot/locales/en.json
+@@ -17,7 +17,7 @@
+   "command.privacy": "What the bot stores",
+   "command.cancel": "Cancel your request",
+   "command.id": "Show your Telegram ID",
+-  "help.main": "Send a public YouTube, TikTok or Instagram video link, a YouTube playlist or a TikTok photo post.\n\n🔎 Type a title or use /search followed by a title. Use /music for songs.\nIn any chat, type @{username} followed by a title. Add music before the title to search for songs. Tap a result to share it in the chat or use the button above the list to choose privately.\n\n📋 Playlists — choose a format once and get each video as a separate file.\n🎬 MP4 — choose a resolution up to 1080p. Tap a timestamp in the caption to jump to a chapter when available.\n📷 TikTok — download photos and audio separately.\n🎧 MP3 — audio only, at 128, 192 or 320 kbps.\n\nShorts and Reels work too. For Instagram carousels, I use the first available video. Format options depend on duration and file size.\n\nOnly download and process content you own or have permission to use, including the audio.\n\n{account}\n/language — change language\n/cancel — cancel a download\n/id — show your Telegram ID",
++  "help.main": "Send a public YouTube, TikTok or Instagram video link, a YouTube playlist or a TikTok photo post.\n\n🔎 Type a title or use /search followed by a title. Use /music for songs.\nIn any chat, type @{username} followed by a title. Add music before the title to search for songs. Tap a result to send audio to that chat at the best available quality. For MP4 or manual quality selection, tap “Choose privately in the bot”.\n\n📋 Playlists — choose a format once and get each video as a separate file.\n🎬 MP4 — choose a resolution up to 1080p. Tap a timestamp in the caption to jump to a chapter when available.\n📷 TikTok — download photos and audio separately.\n🎧 MP3 — audio only, at 128, 192 or 320 kbps.\n\nShorts and Reels work too. For Instagram carousels, I use the first available video. Format options depend on duration and file size.\n\nOnly download and process content you own or have permission to use, including the audio.\n\n{account}\n/language — change language\n/cancel — cancel a download\n/id — show your Telegram ID",
+   "help.user": "You get {free} free downloads per day. Join a promoted channel for {bonus} more when an offer is available.\n/luck — try to win 1–3 downloads valid until midnight\n/buy — buy one download for {download_price} ⭐ with no expiry\n/limits — check your balance and bonuses\n/premium — subscribe with Stars",
+   "help.admin": "\n/admin — manage the bot\n/luck — try the demo\n/limits — check your access",
+   "error.link": "Send one link to a video, YouTube playlist or TikTok photo post. To search, send a title of 2–120 characters or use /music followed by a song title.",
+@@ -171,7 +171,7 @@
+   "access.admin": "♾ You’re an admin. You have unlimited daily downloads and no ads.",
+   "access.download_terms": "One download for {download_price} ⭐. This is a one-time purchase with no expiry. Your daily allowance and bonuses are used first. A purchased download is only spent after successful delivery. Each file in a playlist counts separately.",
+   "access.terms": "Admins have unlimited daily downloads. Everyone gets {free} free downloads per day, including repeats. Failed requests and cancellations before delivery are free. Each video or audio file in a playlist counts separately. All photos from a post sent in one request count as one download. An MP3 counts separately. During a promotion, joining a channel can give you {bonus} extra downloads once per day, valid until midnight.\n\nUse /buy to purchase a download. {download_terms}\n\nTry your luck with /luck. You get one free try per day. {rules} When sales are open, each additional try costs {attempt_price} ⭐ with no auto-renewal. A win is not guaranteed. Prizes add up and expire at midnight in the bot’s time zone (/limits). They cannot be transferred or exchanged for cash.\n\nPremium removes ads and the daily quota. File size limits, video availability and the limit of one active request still apply. Stars are charged every 30 days. Turn off auto-renewal with /premium. Access continues until the paid period ends.\n\nOnly download and convert content you have permission to use. For help or refunds, use /paysupport. For data handling, see /privacy.",
+-  "access.privacy": "The bot stores your numeric Telegram ID, luck results, daily counters and bonus channel ID for today and the previous 30 days to track quotas and statistics. It asks Telegram for your membership status when you claim a channel bonus. The database keeps invoice, payment and purchased download usage records for purchases, subscriptions and refunds. If you choose a language, the bot stores it with your ID until you switch back to automatic selection in /language.\n\nVideo links and titles are never written to the database. Menus and sent file IDs stay in memory for up to 10 minutes after use. The bot contacts the source platform to process a link and deletes temporary files after processing. Sent files remain in Telegram. For data questions, use /paysupport.\n\nThe bot sends search terms to YouTube or YouTube Music. Queries and results stay in memory for up to 5 minutes, and open menus for up to 10 minutes after use. Selecting an inline result posts a card to the current chat. Choose the private option above the results to keep it out of the chat.",
++  "access.privacy": "The bot stores your numeric Telegram ID, luck results, daily counters and bonus channel ID for today and the previous 30 days to track quotas and statistics. It asks Telegram for your membership status when you claim a channel bonus. The database keeps invoice, payment and purchased download usage records for purchases, subscriptions and refunds. If you choose a language, the bot stores it with your ID until you switch back to automatic selection in /language.\n\nVideo links and titles are never written to the database. Menus and selection data stay in memory for up to 10 minutes after use. For inline audio, the database keeps a Telegram file ID and a hash of the video ID for up to 7 days, without a user association. The bot contacts the source platform to process a link and deletes temporary files after processing. Sent files remain in Telegram. For data questions, use /paysupport.\n\nThe bot sends search terms to YouTube or YouTube Music. Queries and results stay in memory for up to 5 minutes, and open menus for up to 10 minutes after use. Selecting an inline result shares the audio with that chat. For a first upload the bot silently sends the track to a private staging channel or your private chat with the bot, then tries to delete that temporary copy. Use the private option above the results for manual format selection.",
+   "access.admin_subscription": "\nManage your active subscription with /premium.",
+   "access.admin_credits": "\nPurchased downloads saved — {credits}. They stay available while you have unlimited access.",
+   "limits.daily": "{prefix}Daily downloads left — {daily_remaining} of {limit}.\nResets at midnight ({zone}).",
+@@ -279,7 +279,7 @@
+   "error.forbidden": "Access denied",
+   "command.search": "Search YouTube for videos",
+   "command.music": "Find a song by artist or title",
+-  "search.prompt": "Type a video title or an artist and song name.\n\nTo search for songs, send /music followed by the title. In any chat, type @{username} followed by a title.",
++  "search.prompt": "Type a video title or an artist and song name.\n\nTo search for songs, send /music followed by the title. To share audio in another chat, type @{username} and a title there, then tap a track.",
+   "search.song_prompt": "Type a song, artist or both. Try Mozart Lacrimosa.",
+   "search.loading": "🔎 Searching YouTube…",
+   "search.music": "🎧 YouTube Music · {title}",
+@@ -293,8 +293,19 @@
+   "search.empty": "No matches. Try another title or switch between videos and music.",
+   "search.error": "Couldn't load results from YouTube. Try again later or send a link.",
+   "search.expired": "This search has expired. Send the title again.",
+-  "search.inline_hint": "Search videos and songs · How to search",
++  "search.inline_hint": "Find audio by title",
+   "search.private": "🔒 Choose privately in the bot",
+   "search.no_inline": "No matches · Search in private",
+-  "search.retry_private": "Retry search privately"
++  "search.retry_private": "Retry search privately",
++  "inline.request": "🎧 Tap if the upload hasn't started",
++  "inline.loading": "🎧 Preparing audio…\n{title}",
++  "inline.started": "Preparing audio…",
++  "inline.failed": "Couldn't send audio. Try searching again later.",
++  "inline.limit": "Audio unavailable. Check /limits in your private chat with the bot.",
++  "inline.balance": "Check download balance",
++  "inline.silent": "This video has no available audio track.",
++  "inline.too_large": "The audio exceeds the file size limit. Choose a shorter track.",
++  "inline.busy": "Wait for the previous download to finish, then choose the track again.",
++  "inline.start": "Open a private chat with the bot, tap /start and select the track again.",
++  "inline.cancelled": "Audio delivery cancelled."
+ }
+diff --git a/videobot/locales/ru.json b/videobot/locales/ru.json
+index 7987ee6..a6f7d3c 100644
+--- a/videobot/locales/ru.json
++++ b/videobot/locales/ru.json
+@@ -17,7 +17,7 @@
+   "command.privacy": "Что хранит бот",
+   "command.cancel": "Отменить запрос",
+   "command.id": "Мой Telegram ID",
+-  "help.main": "Пришлите ссылку на открытое видео из YouTube, TikTok или Instagram, плейлист YouTube или фотопост TikTok.\n\n🔎 Напишите название видео или /search и запрос. Для песен — /music и название.\nВ любом чате введите @{username} и название. Для музыки добавьте перед названием слово music. Нажмите на результат, чтобы поделиться им в чате, или на кнопку над списком, чтобы выбрать в личке.\n\n📋 Плейлист — выберите формат один раз. Каждый ролик придёт отдельным файлом.\n🎬 MP4 — выберите разрешение до 1080p. Если у видео есть главы, нажмите на таймкод в подписи для перехода.\n📷 TikTok — фото из поста и звук можно скачать отдельно.\n🎧 MP3 — только звук, 128, 192 или 320 кбит/с.\n\nПодойдут и короткие ролики Shorts и Reels. Для карусели Instagram беру первое доступное видео. Покажу варианты с учётом длительности и размера файла.\n\nИспользуйте только свои записи или материалы, на скачивание и обработку которых у вас есть разрешение, включая звук.\n\n{account}\n/language — сменить язык\n/cancel — отменить загрузку\n/id — узнать свой Telegram ID",
++  "help.main": "Пришлите ссылку на открытое видео из YouTube, TikTok или Instagram, плейлист YouTube или фотопост TikTok.\n\n🔎 Напишите название видео или /search и запрос. Для песен — /music и название.\nВ любом чате введите @{username} и название. Для музыки добавьте перед названием слово music. Нажмите на результат, чтобы отправить аудио прямо в этот чат. Бот сам выберет качество. Для MP4 или ручного выбора нажмите «Выбрать в личке с ботом».\n\n📋 Плейлист — выберите формат один раз. Каждый ролик придёт отдельным файлом.\n🎬 MP4 — выберите разрешение до 1080p. Если у видео есть главы, нажмите на таймкод в подписи для перехода.\n📷 TikTok — фото из поста и звук можно скачать отдельно.\n🎧 MP3 — только звук, 128, 192 или 320 кбит/с.\n\nПодойдут и короткие ролики Shorts и Reels. Для карусели Instagram беру первое доступное видео. Покажу варианты с учётом длительности и размера файла.\n\nИспользуйте только свои записи или материалы, на скачивание и обработку которых у вас есть разрешение, включая звук.\n\n{account}\n/language — сменить язык\n/cancel — отменить загрузку\n/id — узнать свой Telegram ID",
+   "help.user": "Бесплатно — {free} скачиваний в день. За подписку на канал во время акции — ещё {bonus}.\n/luck — шанс выиграть от 1 до 3 скачиваний до полуночи\n/buy — купить одно скачивание за {download_price} ⭐ без срока действия\n/limits — остаток и бонус\n/premium — подписка за Stars",
+   "help.admin": "\n/admin — панель управления\n/luck — испытать удачу в деморежиме\n/limits — проверить доступ",
+   "error.link": "Пришлите одну ссылку на видео, плейлист YouTube или фотопост TikTok. Для поиска отправьте название длиной от 2 до 120 символов или /music и название песни.",
+@@ -171,7 +171,7 @@
+   "access.admin": "♾ Вы администратор. Скачивания без дневного лимита и рекламы.",
+   "access.download_terms": "Одно скачивание за {download_price} ⭐. Разовая оплата без автопродления. Покупка не сгорает в полночь. Сначала расходуются дневной лимит и бонусы. Купленное скачивание списывается только после успешной отправки. В плейлисте каждый файл считается отдельно.",
+   "access.terms": "У администраторов нет дневного лимита. Бесплатно — {free} скачиваний в сутки, включая повторы. Ошибки и отмена до отправки бесплатны. Для плейлиста каждый отправленный ролик или аудиофайл считается отдельно. Все фото одного поста за одно нажатие считаются одной отправкой, MP3 — отдельной. Во время акции за подписку на канал можно получить ещё {bonus} скачиваний до полуночи, один раз в день.\n\nПокупка через /buy. {download_terms}\n\nИспытать удачу — /luck. Одна бесплатная попытка в день. {rules} При открытых продажах следующая попытка стоит {attempt_price} ⭐, без автопродления. Оплачивается попытка, выигрыш не гарантирован. Призы суммируются до полуночи по времени бота (/limits). Обменять их на деньги или передать нельзя.\n\nPremium снимает дневную квоту и убирает рекламу. Ограничения на размер, доступность ролика и один активный запрос остаются. Оплата в Stars каждые 30 дней. Отключить автопродление можно в /premium. Доступ сохранится до конца оплаченного срока.\n\nИспользуйте только материалы, которые вам разрешено скачивать и преобразовывать. Поддержка и запросы на возврат — /paysupport. Данные — /privacy.",
+-  "access.privacy": "Для квот и статистики бот хранит числовой Telegram ID, результаты попыток, дневные счётчики и ID канала бонуса за сегодня и 30 прошлых дней. При проверке подписки бот запрашивает у Telegram статус участия. Для учёта покупок, подписки и возвратов в базе остаются сведения о счетах, платежах и использовании купленных скачиваний. Если вы выбрали язык вручную, бот хранит его вместе с ID до возврата к автоматическому выбору в /language.\n\nСсылки на ролики и названия в базу не записываются. Меню и идентификаторы готовых файлов хранятся в памяти до 10 минут после использования. Для обработки ссылки бот обращается к площадке. Временные файлы удаляются после обработки. Отправленные файлы остаются в Telegram. По вопросам о данных напишите в /paysupport.\n\nБот отправляет поисковые запросы на YouTube или YouTube Music. Запросы и результаты хранятся только в памяти до 5 минут, открытое меню — до 10 минут после использования. Выбранная через @ карточка видна участникам чата. Чтобы не публиковать её, выберите поиск в личке.",
++  "access.privacy": "Для квот и статистики бот хранит числовой Telegram ID, результаты попыток, дневные счётчики и ID канала бонуса за сегодня и 30 прошлых дней. При проверке подписки бот запрашивает у Telegram статус участия. Для учёта покупок, подписки и возвратов в базе остаются сведения о счетах, платежах и использовании купленных скачиваний. Если вы выбрали язык вручную, бот хранит его вместе с ID до возврата к автоматическому выбору в /language.\n\nСсылки на ролики и названия в базу не записываются. Меню и данные выбора хранятся в памяти до 10 минут после использования. Для повторной отправки аудио через @ база хранит до 7 дней идентификатор файла Telegram и хеш ролика без привязки к пользователю. Для обработки ссылки бот обращается к площадке. Временные файлы удаляются после обработки. Отправленные файлы остаются в Telegram. По вопросам о данных напишите в /paysupport.\n\nБот отправляет поисковые запросы на YouTube или YouTube Music. Запросы и результаты хранятся только в памяти до 5 минут, открытое меню — до 10 минут после использования. Выбранное через @ аудио получат участники чата. При первой отправке бот загружает трек без уведомления в закрытый служебный канал или в вашу личку с ботом и пытается удалить эту временную копию. Чтобы выбрать формат в личке, нажмите кнопку над результатами.",
+   "access.admin_subscription": "\nУправление действующей платной подпиской — /premium.",
+   "access.admin_credits": "\nКупленных скачиваний в запасе — {credits}. Пока действует безлимит, они сохраняются.",
+   "limits.daily": "{prefix}Дневной остаток — {daily_remaining} из {limit}.\nСброс в 00:00 ({zone}).",
+@@ -279,7 +279,7 @@
+   "error.forbidden": "Нет доступа",
+   "command.search": "Найти видео на YouTube",
+   "command.music": "Найти песню по исполнителю или названию",
+-  "search.prompt": "Напишите название видео или песню с именем исполнителя.\n\nДля поиска треков отправьте /music и название. Можно искать из любого чата через @{username} и название.",
++  "search.prompt": "Напишите название видео или песню с именем исполнителя.\n\nДля поиска треков отправьте /music и название. Чтобы отправить аудио в другой чат, введите там @{username} и название, затем выберите трек.",
+   "search.song_prompt": "Напишите название песни, исполнителя или оба сразу. Например, Mozart Lacrimosa.",
+   "search.loading": "🔎 Ищу на YouTube…",
+   "search.music": "🎧 YouTube Music · {title}",
+@@ -293,8 +293,19 @@
+   "search.empty": "Ничего не нашёл. Уточните название или переключитесь между видео и музыкой.",
+   "search.error": "Не удалось получить результаты YouTube. Повторите поиск позже или пришлите ссылку.",
+   "search.expired": "Поиск устарел. Отправьте название ещё раз.",
+-  "search.inline_hint": "Поиск видео и музыки · Как искать",
++  "search.inline_hint": "Искать аудио по названию",
+   "search.private": "🔒 Выбрать в личке с ботом",
+   "search.no_inline": "Нет результатов · Искать в личке",
+-  "search.retry_private": "Повторить поиск в личке"
++  "search.retry_private": "Повторить поиск в личке",
++  "inline.request": "🎧 Если загрузка не началась, нажмите здесь",
++  "inline.loading": "🎧 Готовлю аудио…\n{title}",
++  "inline.started": "Готовлю аудио…",
++  "inline.failed": "Не удалось отправить аудио. Повторите поиск позже.",
++  "inline.limit": "Сейчас отправка недоступна. Проверьте /limits в личке с ботом.",
++  "inline.balance": "Проверить лимит скачиваний",
++  "inline.silent": "У этого видео нет доступной аудиодорожки.",
++  "inline.too_large": "Аудиофайл превышает лимит бота. Выберите трек покороче.",
++  "inline.busy": "Дождитесь окончания предыдущей загрузки и выберите трек ещё раз.",
++  "inline.start": "Откройте личку с ботом, нажмите /start и снова выберите трек.",
++  "inline.cancelled": "Отправка аудио отменена."
+ }
+diff --git a/videobot/media.py b/videobot/media.py
+index 3e58962..922cfbe 100644
+--- a/videobot/media.py
++++ b/videobot/media.py
+@@ -131,6 +131,10 @@ class RateLimited(MediaError):
+     """Further playlist requests should wait, keeping the current position."""
+ 
+ 
++class TooLarge(MediaError):
++    """Encoded media exceeds the configured Telegram limit."""
++
++
+ class NoVideo(MediaError):
+     """The extractor returned an audio-only publication."""
+ 
+@@ -480,7 +484,7 @@ def video_options(info: Streams, target: int, size: int, *, force_encode: bool =
+             return args + ["-c", "copy"]
+         return args + ["-c:v", "copy", "-c:a", "aac", "-ac", "2", "-b:a", f"{audio_rate}k"]
+     if rate < min_rate(target):
+-        raise MediaError(t("media.too_large"))
++        raise TooLarge(t("media.too_large"))
+     rate = min(rate, 8000)
+     args.extend(
+         [
+@@ -542,7 +546,7 @@ async def convert(source: Path, choice: Choice, *, report: Report | None = None)
+         if not info.audio:
+             raise MediaError(t("media.no_audio"))
+         if not fits_audio(choice.value, info.duration):
+-            raise MediaError(t("media.too_large"))
++            raise TooLarge(t("media.too_large"))
+         target = source.with_name("result.mp3")
+         args.extend(
+             [
+@@ -579,14 +583,72 @@ async def convert(source: Path, choice: Choice, *, report: Report | None = None)
+             if attempt or "copy" not in options:
+                 raise MediaError(t("media.convert")) from None
+         if attempt or "copy" not in options:
+-            raise MediaError(t("media.too_large"))
++            raise TooLarge(t("media.too_large"))
+         # If copying a stream fails or overshoots, retry once with full encoding.
+         options = video_options(info, choice.value, size, force_encode=True)
+     if target.stat().st_size > UPLOAD_LIMIT:
+-        raise MediaError(t("media.too_large"))
++        raise TooLarge(t("media.too_large"))
+     final = await probe(target)
+     if choice.kind == "a" and not final.audio:
+         raise MediaError(t("media.no_audio"))
+     if choice.kind == "v" and not final.video:
+         raise MediaError(t("media.missing"))
+     return Output(target, max(1, round(final.duration)), final.width, final.height, not final.audio)
++
++
++def best_audio_choice(clip: Clip) -> Choice:
++    if not clip.has_audio:
++        raise MediaError(t("inline.silent"))
++    choice = max(clip.audio_choices(), key=lambda c: c.value, default=None)
++    if not choice:
++        raise MediaError(t("inline.too_large"))
++    return choice
++
++
++async def inline_audio_file(source: Path) -> Output:
++    """Keep the original AAC or MP3 bitstream when Telegram can play it."""
++    info = await probe(source)
++    if not info.audio:
++        raise MediaError(t("inline.silent"))
++    suffix = {"aac": ".m4a", "mp3": ".mp3"}.get(info.audio.get("codec_name"))
++    if suffix:
++        # Strip video, cover art, metadata and additional streams without re-encoding.
++        target = source.with_name("track" + suffix)
++        args = [
++            "ffmpeg",
++            "-nostdin",
++            "-loglevel",
++            "error",
++            "-y",
++            "-protocol_whitelist",
++            "file",
++            "-i",
++            str(source.resolve()),
++            "-map",
++            "0:a:0",
++            "-vn",
++            "-map_metadata",
++            "-1",
++            "-map_chapters",
++            "-1",
++            "-c:a",
++            "copy",
++            str(target.resolve()),
++        ]
++        try:
++            await run(args, source.parent, 120)
++            if 0 < target.stat().st_size <= UPLOAD_LIMIT:
++                checked = await probe(target)
++                if checked.audio and not checked.video:
++                    return Output(target, max(1, round(checked.duration)))
++        except (ToolError, MediaError):
++            pass
++        target.unlink(missing_ok=True)
++    # Use the measured duration, which can differ from YouTube metadata.
++    for rate in sorted(MP3_RATES, reverse=True):
++        if fits_audio(rate, info.duration):
++            try:
++                return await convert(source, Choice("a", rate))
++            except TooLarge:
++                continue
++    raise MediaError(t("inline.too_large"))
+diff --git a/videobot/search_ui.py b/videobot/search_ui.py
+index 91f9830..2b6c235 100644
+--- a/videobot/search_ui.py
++++ b/videobot/search_ui.py
+@@ -1,4 +1,4 @@
+-"""Private search menus and shareable YouTube cards for Telegram inline mode."""
++"""Private search menus and direct audio results for Telegram inline mode."""
+ 
+ import asyncio
+ import secrets
+@@ -8,18 +8,16 @@ from contextlib import suppress
+ from dataclasses import dataclass
+ 
+ from aiogram import Bot
+-from aiogram.exceptions import TelegramAPIError
++from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
+ from aiogram.types import (
+     InlineKeyboardButton,
+     InlineKeyboardMarkup,
+     InlineQuery,
+-    InlineQueryResultArticle,
+     InlineQueryResultsButton,
+-    InputTextMessageContent,
+-    LinkPreviewOptions,
+ )
+ 
+ from .i18n import t
++from .inline_audio import InlineAudio, stale_id
+ from .process import MediaError
+ from .search import CACHE_SIZE, CACHE_TTL, Hit, Query, Search, query_from_text
+ 
+@@ -64,31 +62,9 @@ class SearchMenu:
+         return "\n\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+ 
+ 
+-def article(item: Hit, music: bool, username: str) -> InlineQueryResultArticle:
+-    # Only public video IDs leave the bot. Downloads always run as the person opening the link.
+-    formats = [("a", "🎧 MP3"), ("v", "🎬 MP4")]
+-    if not music:
+-        formats.reverse()
+-    buttons = [
+-        InlineKeyboardButton(text=label, url=f"https://t.me/{username}?start=yt_{kind}_{item.video_id}")
+-        for kind, label in formats
+-    ]
+-    text = "\n".join(filter(None, (item.title, item.details, item.url)))
+-    return InlineQueryResultArticle(
+-        id=("a_" if music else "v_") + item.video_id,
+-        title=item.title,
+-        description=item.details or ("YouTube Music" if music else "YouTube"),
+-        thumbnail_url=f"https://i.ytimg.com/vi/{item.video_id}/mqdefault.jpg",
+-        input_message_content=InputTextMessageContent(
+-            message_text=text,
+-            link_preview_options=LinkPreviewOptions(is_disabled=True),
+-        ),
+-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[buttons]),
+-    )
+-
+-
+ class InlineSearch:
+-    def __init__(self, bot: Bot, search: Search):
++    def __init__(self, bot: Bot, search: Search, audio: InlineAudio):
++        self.audio = audio
+         self.bot = bot
+         self.search = search
+         self.username = ""
+@@ -96,6 +72,7 @@ class InlineSearch:
+         self._private: OrderedDict[str, tuple[int, float, Query]] = OrderedDict()
+ 
+     def prune(self):
++        self.audio.prune()
+         now = time.monotonic()
+         while self._private and next(iter(self._private.values()))[1] <= now:
+             self._private.popitem(last=False)
+@@ -136,13 +113,15 @@ class InlineSearch:
+         button = None
+         query = query_from_text(request.query)
+         if permitted and not request.offset:
+-            if not query:
++            if not self.audio.store.balance(uid).allowed:
++                button = InlineQueryResultsButton(text=t("inline.balance"), start_parameter="limits")
++            elif not query:
+                 button = InlineQueryResultsButton(text=t("search.inline_hint"), start_parameter="search")
+             else:
+                 task = self._running[uid] = asyncio.create_task(self._lookup(query))
+                 try:
+                     items = await task
+-                    results = [article(item, query.music, self.username) for item in items]
++                    results = self.audio.results(uid, items)
+                     label = t("search.private" if items else "search.no_inline")
+                     button = InlineQueryResultsButton(text=label, start_parameter=self._save(uid, query))
+                 except asyncio.CancelledError:
+@@ -155,14 +134,25 @@ class InlineSearch:
+                 finally:
+                     if self._running.get(uid) is task:
+                         del self._running[uid]
+-        # Telegram may already have expired a query when the user types another letter.
+-        with suppress(TelegramAPIError):
++
++        async def send():
+             await self.bot.answer_inline_query(
+                 request.id,
+                 results=results,
+                 button=button,
+                 is_personal=True,
+-                cache_time=20 if results else 0,
++                cache_time=0,
+                 next_offset="",
+                 request_timeout=3,
+             )
++
++        # A stale file_id can cause Telegram to reject an entire result list.
++        with suppress(TelegramAPIError):
++            try:
++                await send()
++            except TelegramBadRequest as exc:
++                if not any(r.type == "audio" for r in results) or not stale_id(exc):
++                    raise
++                self.audio.forget_results(results)
++                results = self.audio.results(uid, items)
++                await send()
+diff --git a/videobot/store.py b/videobot/store.py
+index e9fd08b..906c677 100644
+--- a/videobot/store.py
++++ b/videobot/store.py
+@@ -57,6 +57,10 @@ class Balance:
+         return self.unlimited or self.remaining > 0
+ 
+ 
++AUDIO_TTL = 7 * 86400
++AUDIO_CAP = 2000
++
++
+ class Store:
+     def __init__(self, path: str = ":memory:", timezone: str = "Europe/Moscow", clock=time.time):
+         self.zone = ZoneInfo(timezone)
+@@ -78,6 +82,10 @@ class Store:
+                 revision INTEGER NOT NULL DEFAULT 0
+             );
+             INSERT OR IGNORE INTO settings(id) VALUES(1);
++            CREATE TABLE IF NOT EXISTS inline_audio (
++                cache_key BLOB PRIMARY KEY, file_id TEXT NOT NULL, created INTEGER NOT NULL
++            );
++            CREATE INDEX IF NOT EXISTS audio_age ON inline_audio(created);
+             CREATE TABLE IF NOT EXISTS user_languages (
+                 uid INTEGER PRIMARY KEY, language TEXT NOT NULL CHECK(language IN ('ru','en'))
+             );
+@@ -138,6 +146,7 @@ class Store:
+ 
+     def clean(self):
+         with self.db:
++            self.db.execute("DELETE FROM inline_audio WHERE created <= ?", (self.now() - AUDIO_TTL,))
+             self.db.execute("DELETE FROM daily WHERE day < ?", (self.day(-30),))
+             self.db.execute("DELETE FROM spins WHERE day < ?", (self.day(-30),))
+             self.db.execute(
+@@ -146,6 +155,27 @@ class Store:
+                 (self.now() - 7 * 86400,),
+             )
+ 
++    def audio_file(self, key: bytes) -> str | None:
++        row = self.db.execute(
++            "SELECT file_id FROM inline_audio WHERE cache_key=? AND created>?",
++            (key, self.now() - AUDIO_TTL),
++        ).fetchone()
++        return row[0] if row else None
++
++    def cache_audio(self, key: bytes, file_id: str | None):
++        with self.db:
++            if not file_id:
++                self.db.execute("DELETE FROM inline_audio WHERE cache_key=?", (key,))
++                return
++            self.db.execute(
++                "INSERT OR REPLACE INTO inline_audio VALUES (?,?,?)", (key, file_id, self.now())
++            )
++            self.db.execute(
++                """DELETE FROM inline_audio WHERE rowid IN
++                (SELECT rowid FROM inline_audio ORDER BY created DESC, rowid DESC LIMIT -1 OFFSET ?)""",
++                (AUDIO_CAP,),
++            )
++
+     def language(self, uid: int) -> str | None:
+         row = self.db.execute("SELECT language FROM user_languages WHERE uid=?", (uid,)).fetchone()
+         return row["language"] if row else None
+diff --git a/videobot/tests/test_inline_audio.py b/videobot/tests/test_inline_audio.py
+new file mode 100644
+index 0000000..90e0935
+--- /dev/null
++++ b/videobot/tests/test_inline_audio.py
+@@ -0,0 +1,344 @@
++"""Public search and private quota checks with Telegram-shaped inline updates."""
++
++import asyncio
++import shutil
++import tempfile
++import unittest
++from dataclasses import replace
++from pathlib import Path
++from types import SimpleNamespace
++from unittest.mock import AsyncMock, patch
++
++from aiogram.exceptions import TelegramBadRequest, TelegramForbiddenError
++from aiogram.methods import AnswerInlineQuery, EditMessageMedia, SendAudio
++from aiogram.types import InlineQueryResultCachedAudio, InputMediaAudio
++
++from videobot import media
++from videobot.__main__ import cache_channel
++from videobot.i18n import t
++from videobot.media import Choice, MediaError, Output
++from videobot.process import run
++from videobot.store import AUDIO_TTL, Store
++
++from .test_access import ADMIN, TelegramFixture
++from .test_bot import CLIP, USER, message_data
++from .test_search import TRACKS
++
++CHANNEL = -1001234567890
++
++
++class StorageTests(unittest.TestCase):
++    def test_channel(self):
++        self.assertIsNone(cache_channel("  "))
++        self.assertEqual(cache_channel(" -1001234567890 "), CHANNEL)
++        for value in ("123456", "@public", "-5", "--100123", "-100", "-10012345x"):
++            with self.assertRaises(SystemExit):
++                cache_channel(value)
++
++    def test_reuse_expiry_and_limit(self):
++        with tempfile.TemporaryDirectory() as d:
++            path = str(Path(d) / "db")
++            now = 1700000000
++            store = Store(path, clock=lambda: now)
++            with patch("videobot.store.AUDIO_CAP", 2):
++                for i in range(3):
++                    store.cache_audio(bytes([i]), str(i))
++            self.assertIsNone(store.audio_file(bytes([0])))
++            store.close()
++            store = Store(path, clock=lambda: now)
++            self.addCleanup(store.close)
++            self.assertEqual(store.audio_file(bytes([2])), "2")
++            now += AUDIO_TTL
++            self.assertIsNone(store.audio_file(bytes([2])))
++            store.clean()
++            self.assertFalse(store.db.execute("SELECT * FROM inline_audio").fetchall())
++
++
++class AudioFormatTests(unittest.IsolatedAsyncioTestCase):
++    def test_maximum_bitrate_within_upload_limit(self):
++        with patch.object(media, "UPLOAD_LIMIT", 49000000):
++            for seconds, bitrate in [(200, 320), (1300, 192), (2100, 128)]:
++                self.assertEqual(
++                    media.best_audio_choice(replace(CLIP, duration=seconds)), Choice("a", bitrate)
++                )
++            with self.assertRaises(MediaError):
++                media.best_audio_choice(replace(CLIP, duration=3600))
++            with self.assertRaises(MediaError):
++                media.best_audio_choice(replace(CLIP, has_audio=False))
++
++    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "requires FFmpeg")
++    async def test_real_aac_mp3_and_opus(self):
++        def ff(*args):
++            return ["ffmpeg", "-v", "error", "-nostdin", *args]
++
++        with tempfile.TemporaryDirectory() as tmp:
++            d = Path(tmp)
++            for codec, ext, want in (
++                ("aac", "m4a", "aac"),
++                ("libmp3lame", "mp3", "mp3"),
++                ("libopus", "webm", "mp3"),
++            ):
++                with self.subTest(codec=codec):
++                    src = d / ("input." + ext)
++                    await run(
++                        ff(
++                            "-f",
++                            "lavfi",
++                            "-i",
++                            "sine=frequency=450:duration=1.5",
++                            "-c:a",
++                            codec,
++                            str(src),
++                        ),
++                        d,
++                        10,
++                    )
++                    output = await media.inline_audio_file(src)
++                    result = await media.probe(output.path)
++                    self.assertIsNone(result.video)
++                    self.assertEqual(result.audio["codec_name"], want)
++                    if codec == "libopus":
++                        self.assertEqual(int(result.audio["bit_rate"]), 320000)
++                    else:
++
++                        async def payload(path):
++                            return await run(
++                                ff("-i", str(path), "-map", "0:a:0", "-c:a", "copy", "-f", "hash", "-"),
++                                d,
++                                10,
++                            )
++
++                        self.assertEqual(await payload(src), await payload(output.path))
++
++
++class InlineTests(TelegramFixture, unittest.IsolatedAsyncioTestCase):
++    async def asyncSetUp(self):
++        await super().asyncSetUp()
++        self.audio = self.svc.audio
++        self.audio.cache_chat = CHANNEL
++        self.bot.answer_inline_query = AsyncMock()
++        self.bot.edit_message_media = AsyncMock(return_value=True)
++        self.bot.delete_message = AsyncMock(return_value=True)
++        self.bot.send_audio = AsyncMock(
++            return_value=SimpleNamespace(audio=SimpleNamespace(file_id="file-id"), message_id=87)
++        )
++        self.enterContext(patch("videobot.search_ui.TYPING_DELAY", 0))
++        self.load = self.enterContext(patch.object(self.svc.search, "_request", return_value=TRACKS))
++        self.inspect = self.enterContext(
++            patch.object(media, "inspect_link", side_effect=lambda url, folder: replace(CLIP, url=url))
++        )
++        self.download = self.enterContext(
++            patch.object(media, "download", return_value=Path("download.webm"))
++        )
++        self.encode = self.enterContext(
++            patch.object(media, "inline_audio_file", return_value=Output(Path("result.mp3"), 27))
++        )
++
++    async def search(self, user=USER, query="music Mozart"):
++        await self.feed(
++            inline_query={
++                "from": message_data(user)["from"],
++                "id": "inline",
++                "offset": "",
++                "query": query,
++                "chat_type": "group",
++            }
++        )
++        return self.bot.answer_inline_query.await_args.kwargs
++
++    async def choose(self, result, user=USER, message="inline-id"):
++        await self.feed(
++            chosen_inline_result={
++                "from": message_data(user)["from"],
++                "result_id": result.id,
++                "query": "ignored",
++                "inline_message_id": message,
++            }
++        )
++
++    async def manual(self, result, user=USER):
++        await self.feed(
++            callback_query={
++                "from": message_data(user)["from"],
++                "inline_message_id": "inline-id",
++                "id": "cb",
++                "chat_instance": "a",
++                "data": result.id,
++            }
++        )
++
++    async def complete(self, user=USER):
++        if job := self.audio.active.get(user):
++            await job
++        await asyncio.sleep(0)
++
++    async def test_first_selection_replaces_message_with_player(self):
++        reply = await self.search()
++        self.assertEqual(reply["cache_time"], 0)
++        self.assertTrue(reply["is_personal"])
++        selected = reply["results"][2]
++        self.assertEqual(selected.description, "Artist · 3:15")
++        self.assertNotIn("http", selected.input_message_content.message_text)
++        button = selected.reply_markup.inline_keyboard[0][0]
++        self.assertIsNone(button.url)
++        self.assertEqual(button.callback_data, selected.id)
++        self.inspect.assert_not_awaited()
++        self.assertFalse(self.svc.jobs)
++        self.assertEqual(self.s.balance(USER).used, 0)
++        await self.choose(selected)
++        await self.complete()
++        self.assertEqual(self.inspect.await_args.args[0], TRACKS[2].url)
++        self.assertEqual(self.download.await_args.args[1], Choice("a", 320))
++        sent = self.bot.send_audio.await_args.kwargs
++        self.assertEqual(sent["chat_id"], CHANNEL)
++        self.assertEqual(sent["performer"], "Artist")
++        self.assertTrue(sent["disable_notification"])
++        edit = self.bot.edit_message_media.await_args.kwargs
++        self.assertEqual(edit["inline_message_id"], "inline-id")
++        self.assertIsInstance(edit["media"], InputMediaAudio)
++        self.assertEqual(edit["media"].media, "file-id")
++        self.assertIsNone(edit["reply_markup"])
++        self.assertEqual(self.s.balance(USER).used, 1)
++        self.bot.delete_message.assert_awaited_once_with(chat_id=CHANNEL, message_id=87)
++        self.bot.send_message.assert_not_called()
++        await self.choose(selected)
++        await self.manual(selected)
++        self.assertEqual(self.s.balance(USER).used, 1)
++        self.bot.edit_message_media.assert_awaited_once()
++
++    async def test_metered_hit_is_rechecked_and_native_for_admin(self):
++        key = self.audio.key(TRACKS[0])
++        self.s.cache_audio(key, "warm")
++        result = (await self.search(USER, "Mozart"))["results"][0]
++        await self.choose(result)
++        await self.complete()
++        self.assertEqual(self.bot.edit_message_media.await_args.kwargs["media"].media, "warm")
++        self.assertEqual(self.s.balance(USER).used, 1)
++        admin = (await self.search(ADMIN))["results"][0]
++        self.assertIsInstance(admin, InlineQueryResultCachedAudio)
++        self.assertEqual(admin.audio_file_id, "warm")
++        self.assertIsNone(admin.input_message_content)
++        await self.choose(admin, ADMIN, None)
++        self.inspect.assert_not_awaited()
++        self.bot.send_audio.assert_not_awaited()
++        self.bot.edit_message_media.assert_awaited_once()
++        self.assertEqual(self.s.balance(ADMIN).used, 0)
++
++    async def test_manual_fallback_same_sender_only_and_no_duplicate(self):
++        selected = (await self.search())["results"][0]
++        await self.manual(selected, USER + 1)
++        self.inspect.assert_not_awaited()
++        await self.choose(selected, USER, None)
++        self.inspect.assert_not_awaited()
++        await self.manual(selected)
++        await self.choose(selected)
++        await self.complete()
++        self.bot.edit_message_media.assert_awaited_once()
++        self.assertEqual(self.s.balance(USER).used, 1)
++        self.assertEqual(self.s.balance(USER + 1).used, 0)
++
++    async def test_quota_between_typing_and_selection(self):
++        selected = (await self.search())["results"][0]
++        self.s.db.execute("INSERT INTO daily(day,uid,used) VALUES (?,?,5)", (self.s.day(), USER))
++        await self.choose(selected)
++        self.inspect.assert_not_awaited()
++        self.assertEqual(self.bot.edit_message_text.await_args.kwargs["text"], t("inline.limit"))
++        reply = await self.search()
++        self.assertFalse(reply["results"])
++        self.assertEqual(reply["button"].start_parameter, "limits")
++        self.assertEqual(self.s.balance(USER).used, 5)
++
++    async def test_concurrent_users_share_one_upload(self):
++        one = (await self.search())["results"][0]
++        two = (await self.search(USER + 1))["results"][0]
++        start, release = asyncio.Event(), asyncio.Event()
++
++        async def hold(*args):
++            start.set()
++            await release.wait()
++            return CLIP
++
++        self.inspect.side_effect = hold
++        await self.choose(one)
++        await asyncio.wait_for(start.wait(), 1)
++        await self.choose(two, USER + 1, "second-id")
++        await self.msg("/music another song")
++        self.assertNotIn(USER, self.svc.jobs)
++        release.set()
++        await asyncio.gather(self.complete(), self.complete(USER + 1))
++        self.bot.send_audio.assert_awaited_once()
++        self.assertEqual(self.bot.edit_message_media.await_count, 2)
++        self.assertEqual(self.s.balance(USER).used, 1)
++        self.assertEqual(self.s.balance(USER + 1).used, 1)
++
++    async def test_private_staging_and_failed_edit_no_charge(self):
++        self.audio.cache_chat = None
++        selected = (await self.search())["results"][0]
++        self.bot.edit_message_media.side_effect = TelegramBadRequest(
++            method=EditMessageMedia(media=InputMediaAudio(media="id")), message="not found"
++        )
++        with self.assertLogs("videobot.inline_audio", level="WARNING"):
++            await self.choose(selected)
++            await self.complete()
++        self.assertEqual(self.bot.send_audio.await_args.kwargs["chat_id"], USER)
++        self.bot.delete_message.assert_awaited_once_with(chat_id=USER, message_id=87)
++        self.assertIsNone(self.s.audio_file(self.audio.key(TRACKS[0])))
++        self.assertEqual(self.s.balance(USER).used, 0)
++
++    async def test_private_upload_needs_start(self):
++        self.audio.cache_chat = None
++        self.bot.send_audio.side_effect = TelegramForbiddenError(
++            method=SendAudio(chat_id=USER, audio="id"), message="bot can't initiate conversation"
++        )
++        await self.choose((await self.search())["results"][0])
++        await self.complete()
++        self.assertIn("/start", self.bot.edit_message_text.await_args.kwargs["text"])
++        self.bot.edit_message_media.assert_not_awaited()
++        self.bot.delete_message.assert_not_awaited()
++        self.assertEqual(self.s.balance(USER).used, 0)
++
++    async def test_invalid_cached_id_recovers_without_double_charge(self):
++        key = self.audio.key(TRACKS[0])
++        self.s.cache_audio(key, "expired")
++        self.bot.edit_message_media.side_effect = [
++            TelegramBadRequest(
++                method=EditMessageMedia(media=InputMediaAudio(media="expired")),
++                message="wrong file identifier",
++            ),
++            True,
++        ]
++        await self.choose((await self.search())["results"][0])
++        await self.complete()
++        self.assertEqual(self.s.audio_file(key), "file-id")
++        self.assertEqual(self.bot.edit_message_media.await_count, 2)
++        self.assertEqual(self.s.balance(USER).used, 1)
++
++    async def test_expired_native_results_do_not_break_search(self):
++        key = self.audio.key(TRACKS[0])
++        self.s.cache_audio(key, "expired")
++        self.bot.answer_inline_query.side_effect = [
++            TelegramBadRequest(
++                method=AnswerInlineQuery(inline_query_id="test", results=[]), message="invalid file_id"
++            ),
++            True,
++        ]
++        reply = await self.search(ADMIN)
++        self.assertEqual(self.bot.answer_inline_query.await_count, 2)
++        self.assertIsNone(self.s.audio_file(key))
++        self.assertEqual(reply["results"][0].type, "article")
++
++    async def test_cancel_during_fetch(self):
++        started = asyncio.Event()
++
++        async def wait(*args):
++            started.set()
++            await asyncio.Event().wait()
++
++        self.inspect.side_effect = wait
++        await self.choose((await self.search())["results"][0])
++        await asyncio.wait_for(started.wait(), 1)
++        await self.msg("/cancel")
++        self.assertEqual(self.bot.edit_message_text.await_args.kwargs["text"], t("inline.cancelled"))
++        self.assertEqual(self.s.balance(USER).used, 0)
++        self.bot.send_audio.assert_not_awaited()
++        self.assertFalse(self.audio.active)
+diff --git a/videobot/tests/test_search.py b/videobot/tests/test_search.py
+index b42c9d1..567239b 100644
+--- a/videobot/tests/test_search.py
++++ b/videobot/tests/test_search.py
+@@ -300,22 +300,13 @@ class SearchFlowTests(TelegramFixture, unittest.IsolatedAsyncioTestCase):
+         self.inspect.assert_awaited_once()
+         self.load.assert_not_awaited()
+ 
+-    async def test_inline_card_download_opens_for_the_recipient(self):
+-        reply = await self.inline("music Mozart")
+-        self.assertTrue(reply["is_personal"])
+-        self.assertEqual(len(reply["results"]), 10)
+-        article = reply["results"][0]
+-        self.assertEqual(article.description, "Artist · 3:15")
+-        self.assertIn(TRACKS[0].url, article.input_message_content.message_text)
+-        mp3, mp4 = article.reply_markup.inline_keyboard[0]
+-        self.assertEqual(mp3.url, f"https://t.me/TestSearchBot?start=yt_a_{TRACKS[0].video_id}")
+-        self.assertFalse(self.svc.jobs)
+-        self.inspect.assert_not_awaited()
+-        job = await self.open("/start " + mp3.url.split("=")[1], USER + 1)
++    async def test_existing_shared_cards_still_open_for_the_recipient(self):
++        # Links in messages sent by version 3.7 keep working after the upgrade.
++        job = await self.open("/start yt_a_" + TRACKS[0].video_id, USER + 1)
+         self.assertIn("a192", self.buttons())
+         self.assertNotIn("v720", self.buttons())
+         self.assertEqual(job.url, TRACKS[0].url)
+-        await self.open("/start " + mp4.url.split("=")[1], USER + 1)
++        await self.open("/start yt_v_" + TRACKS[0].video_id, USER + 1)
+         # Cached metadata lets the second link send its format menu immediately.
+         self.inspect.assert_awaited_once()
+         self.assertIn("v720", self.buttons(new=True))

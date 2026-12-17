@@ -15,9 +15,13 @@ Five downloads per day are free. Check your balance with `/limits` or try `/luck
 | Videos | `Big Buck Bunny` or `/search Big Buck Bunny` | `@YourBot Big Buck Bunny` |
 | Songs | `/music Mozart Lacrimosa` | `@YourBot music Mozart Lacrimosa` |
 
-Enable inline mode once with `/setinline` in [BotFather](https://t.me/BotFather). Select your bot and enter a prompt such as `Search YouTube or type music and a song title`. Replace `@YourBot` with its username. No YouTube API key is required.
+Selecting either type of inline result sends playable audio to the current chat. Use the private button above the list for MP4 or manual quality selection. Only a successful delivery counts against the sender's balance.
 
-Selecting a result in another chat shares a YouTube card. Its MP3 and MP4 buttons open quality selection in private. To keep the result private, use the button above the list. Only a successful file delivery counts toward the recipient's quota.
+1. Enable `/setinline` in [BotFather](https://t.me/BotFather) and set a prompt such as `Search YouTube for audio`.
+2. Set `/setinlinefeedback` to **100%** for automatic delivery. If feedback is missing, the sender can tap the button on the loading message.
+3. By default, each user should start the bot privately once. To support first-time users, set `INLINE_CACHE_CHAT_ID` to a dedicated private channel ID such as `-1001234567890`. Use a channel without a discussion group and give the bot permission to post and delete messages.
+
+On first use the bot prepares only the selected track. It preserves compatible AAC and MP3 streams when they fit, otherwise it encodes MP3 at the highest fitting preset (320, 192 or 128 kbps). Telegram requires an existing file ID to replace the loading message with a player. The bot silently uploads to the configured channel or the sender's private chat, then attempts to delete that temporary message. SQLite caches up to 2,000 Telegram file IDs for seven days. No external file server or YouTube API key is required.
 
 ## Kubernetes
 

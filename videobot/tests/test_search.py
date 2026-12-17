@@ -300,22 +300,13 @@ class SearchFlowTests(TelegramFixture, unittest.IsolatedAsyncioTestCase):
         self.inspect.assert_awaited_once()
         self.load.assert_not_awaited()
 
-    async def test_inline_card_download_opens_for_the_recipient(self):
-        reply = await self.inline("music Mozart")
-        self.assertTrue(reply["is_personal"])
-        self.assertEqual(len(reply["results"]), 10)
-        article = reply["results"][0]
-        self.assertEqual(article.description, "Artist · 3:15")
-        self.assertIn(TRACKS[0].url, article.input_message_content.message_text)
-        mp3, mp4 = article.reply_markup.inline_keyboard[0]
-        self.assertEqual(mp3.url, f"https://t.me/TestSearchBot?start=yt_a_{TRACKS[0].video_id}")
-        self.assertFalse(self.svc.jobs)
-        self.inspect.assert_not_awaited()
-        job = await self.open("/start " + mp3.url.split("=")[1], USER + 1)
+    async def test_existing_shared_cards_still_open_for_the_recipient(self):
+        # Links in messages sent by version 3.7 keep working after the upgrade.
+        job = await self.open("/start yt_a_" + TRACKS[0].video_id, USER + 1)
         self.assertIn("a192", self.buttons())
         self.assertNotIn("v720", self.buttons())
         self.assertEqual(job.url, TRACKS[0].url)
-        await self.open("/start " + mp4.url.split("=")[1], USER + 1)
+        await self.open("/start yt_v_" + TRACKS[0].video_id, USER + 1)
         # Cached metadata lets the second link send its format menu immediately.
         self.inspect.assert_awaited_once()
         self.assertIn("v720", self.buttons(new=True))

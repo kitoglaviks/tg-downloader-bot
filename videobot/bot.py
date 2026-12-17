@@ -19,6 +19,7 @@ from aiogram.exceptions import (
 )
 from aiogram.types import (
     CallbackQuery,
+    ChosenInlineResult,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
     InlineQuery,
@@ -32,6 +33,7 @@ from . import media as formats
 from .access import Access
 from .chapters import Chapter, with_chapters
 from .i18n import megabytes, t
+from .inline_audio import PREFIX, InlineAudio
 from .language import Language
 from .links import PLAYLIST_BASE, playlist_url, video_url
 from .media import (
@@ -205,12 +207,12 @@ class VideoBot:
         *,
         store: Store | None = None,
         admins: set[int] | None = None,
+        cache_chat: int | None = None,
     ):
         self.bot = bot
         self.store = store or Store()
         self.language = Language(bot, self.store)
         self.search = Search()
-        self.inline = InlineSearch(bot, self.search)
         self.access = Access(bot, self.store, admins or set(), allowed)
         self.heartbeat = os.getenv("HEARTBEAT_PATH")
         self.jobs: dict[int, Job] = {}
@@ -218,6 +220,10 @@ class VideoBot:
         self.fetches = asyncio.Semaphore(workers)
         self.workspaces = asyncio.Semaphore(1 if formats.UPLOAD_LIMIT > 380_000_000 else workers)
         self.encoder = asyncio.Semaphore(1)
+        self.audio = InlineAudio(
+            bot, self.store, cache_chat, self.fetches, self.workspaces, self.encoder
+        )
+        self.inline = InlineSearch(bot, self.search, self.audio)
         self.files: OrderedDict[tuple[int, str, Choice], SentFile] = OrderedDict()
 
     @property
@@ -234,11 +240,28 @@ class VideoBot:
         dp.message.register(self.message)
         dp.callback_query.register(self.callback)
         dp.inline_query.register(self.inline_query)
+        dp.chosen_inline_result.register(self.chosen_inline_result)
         dp.pre_checkout_query.register(self.access.checkout)
         return dp
 
     async def inline_query(self, query: InlineQuery) -> None:
         await self.inline.answer(query, self.access.permitted(query.from_user.id))
+
+    async def chosen_inline_result(self, chosen: ChosenInlineResult) -> None:
+        if chosen.result_id.startswith(PREFIX):
+            await self.select_audio(chosen.from_user.id, chosen.result_id, chosen.inline_message_id)
+
+    async def select_audio(self, user: int, token: str, message: str | None, *, manual=False) -> str:
+        private = self.jobs.get(user)
+        return await self.audio.select(
+            user,
+            token,
+            message,
+            manual=manual,
+            permitted=self.access.permitted(user),
+            busy=bool(private and private.busy),
+            full=self.full(),
+        )
 
     def prune(self) -> None:
         self.search.prune()
@@ -264,6 +287,7 @@ class VideoBot:
 
     async def close(self) -> None:
         tasks = [j.task for j in self.jobs.values() if j.busy]
+        tasks.extend(self.audio.active.values())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -274,7 +298,7 @@ class VideoBot:
         self.store.close()
 
     def full(self) -> bool:
-        return sum(j.busy for j in self.jobs.values()) >= MAX_JOBS
+        return len(self.audio.active) + sum(j.busy for j in self.jobs.values()) >= MAX_JOBS
 
     async def status(self, job: Job, text: str, markup: InlineKeyboardMarkup | None = None) -> None:
         if job.message_id:
@@ -339,7 +363,9 @@ class VideoBot:
         parts = text.split(maxsplit=1)
         arg = parts[1] if len(parts) == 2 else ""
         start = arg if command == "/start" else ""
-        if command in {"/start", "/help"} and not (
+        if start == "limits":
+            await self.access.limits(user)
+        elif command in {"/start", "/help"} and not (
             start == "search" or start.startswith(("yt_", "find_"))
         ):
             account = (
@@ -351,11 +377,15 @@ class VideoBot:
                 user, t("help.main", account=account, username=self.inline.username or "botname")
             )
         elif command == "/cancel":
-            if job:
+            if task := self.audio.active.get(user):
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                await self.bot.send_message(user, t("inline.cancelled"))
+            elif job:
                 await self.cancel(job)
             else:
                 await self.bot.send_message(user, t("status.idle"))
-        elif job and job.busy:
+        elif user in self.audio.active or (job and job.busy):
             await self.bot.send_message(user, t("error.busy"))
         else:
             url = ""
@@ -448,6 +478,12 @@ class VideoBot:
         await self.bot.answer_callback_query(callback.id)
 
     async def callback(self, callback: CallbackQuery) -> None:
+        if (callback.data or "").startswith(PREFIX):
+            reply = await self.select_audio(
+                callback.from_user.id, callback.data, callback.inline_message_id, manual=True
+            )
+            await self.bot.answer_callback_query(callback.id, text=reply or None)
+            return
         if (callback.data or "").startswith("language:"):
             await self.language.callback(callback)
             return
@@ -471,7 +507,7 @@ class VideoBot:
             await self.cancel(job)
             await self.bot.answer_callback_query(callback.id)
             return
-        if job.busy:
+        if job.busy or user in self.audio.active:
             await self.bot.answer_callback_query(callback.id, text=t("error.busy"))
             return
         if job.search and (not job.url or code == "back"):

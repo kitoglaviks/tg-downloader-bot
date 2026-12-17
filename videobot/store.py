@@ -57,6 +57,10 @@ class Balance:
         return self.unlimited or self.remaining > 0
 
 
+AUDIO_TTL = 7 * 86400
+AUDIO_CAP = 2000
+
+
 class Store:
     def __init__(self, path: str = ":memory:", timezone: str = "Europe/Moscow", clock=time.time):
         self.zone = ZoneInfo(timezone)
@@ -78,6 +82,10 @@ class Store:
                 revision INTEGER NOT NULL DEFAULT 0
             );
             INSERT OR IGNORE INTO settings(id) VALUES(1);
+            CREATE TABLE IF NOT EXISTS inline_audio (
+                cache_key BLOB PRIMARY KEY, file_id TEXT NOT NULL, created INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS audio_age ON inline_audio(created);
             CREATE TABLE IF NOT EXISTS user_languages (
                 uid INTEGER PRIMARY KEY, language TEXT NOT NULL CHECK(language IN ('ru','en'))
             );
@@ -138,12 +146,34 @@ class Store:
 
     def clean(self):
         with self.db:
+            self.db.execute("DELETE FROM inline_audio WHERE created <= ?", (self.now() - AUDIO_TTL,))
             self.db.execute("DELETE FROM daily WHERE day < ?", (self.day(-30),))
             self.db.execute("DELETE FROM spins WHERE day < ?", (self.day(-30),))
             self.db.execute(
                 """DELETE FROM invoices WHERE created < ? AND approved IS NULL
                             AND NOT EXISTS(SELECT 1 FROM charges WHERE payload=invoices.payload)""",
                 (self.now() - 7 * 86400,),
+            )
+
+    def audio_file(self, key: bytes) -> str | None:
+        row = self.db.execute(
+            "SELECT file_id FROM inline_audio WHERE cache_key=? AND created>?",
+            (key, self.now() - AUDIO_TTL),
+        ).fetchone()
+        return row[0] if row else None
+
+    def cache_audio(self, key: bytes, file_id: str | None):
+        with self.db:
+            if not file_id:
+                self.db.execute("DELETE FROM inline_audio WHERE cache_key=?", (key,))
+                return
+            self.db.execute(
+                "INSERT OR REPLACE INTO inline_audio VALUES (?,?,?)", (key, file_id, self.now())
+            )
+            self.db.execute(
+                """DELETE FROM inline_audio WHERE rowid IN
+                (SELECT rowid FROM inline_audio ORDER BY created DESC, rowid DESC LIMIT -1 OFFSET ?)""",
+                (AUDIO_CAP,),
             )
 
     def language(self, uid: int) -> str | None:

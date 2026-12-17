@@ -131,6 +131,10 @@ class RateLimited(MediaError):
     """Further playlist requests should wait, keeping the current position."""
 
 
+class TooLarge(MediaError):
+    """Encoded media exceeds the configured Telegram limit."""
+
+
 class NoVideo(MediaError):
     """The extractor returned an audio-only publication."""
 
@@ -480,7 +484,7 @@ def video_options(info: Streams, target: int, size: int, *, force_encode: bool =
             return args + ["-c", "copy"]
         return args + ["-c:v", "copy", "-c:a", "aac", "-ac", "2", "-b:a", f"{audio_rate}k"]
     if rate < min_rate(target):
-        raise MediaError(t("media.too_large"))
+        raise TooLarge(t("media.too_large"))
     rate = min(rate, 8000)
     args.extend(
         [
@@ -542,7 +546,7 @@ async def convert(source: Path, choice: Choice, *, report: Report | None = None)
         if not info.audio:
             raise MediaError(t("media.no_audio"))
         if not fits_audio(choice.value, info.duration):
-            raise MediaError(t("media.too_large"))
+            raise TooLarge(t("media.too_large"))
         target = source.with_name("result.mp3")
         args.extend(
             [
@@ -579,14 +583,72 @@ async def convert(source: Path, choice: Choice, *, report: Report | None = None)
             if attempt or "copy" not in options:
                 raise MediaError(t("media.convert")) from None
         if attempt or "copy" not in options:
-            raise MediaError(t("media.too_large"))
+            raise TooLarge(t("media.too_large"))
         # If copying a stream fails or overshoots, retry once with full encoding.
         options = video_options(info, choice.value, size, force_encode=True)
     if target.stat().st_size > UPLOAD_LIMIT:
-        raise MediaError(t("media.too_large"))
+        raise TooLarge(t("media.too_large"))
     final = await probe(target)
     if choice.kind == "a" and not final.audio:
         raise MediaError(t("media.no_audio"))
     if choice.kind == "v" and not final.video:
         raise MediaError(t("media.missing"))
     return Output(target, max(1, round(final.duration)), final.width, final.height, not final.audio)
+
+
+def best_audio_choice(clip: Clip) -> Choice:
+    if not clip.has_audio:
+        raise MediaError(t("inline.silent"))
+    choice = max(clip.audio_choices(), key=lambda c: c.value, default=None)
+    if not choice:
+        raise MediaError(t("inline.too_large"))
+    return choice
+
+
+async def inline_audio_file(source: Path) -> Output:
+    """Keep the original AAC or MP3 bitstream when Telegram can play it."""
+    info = await probe(source)
+    if not info.audio:
+        raise MediaError(t("inline.silent"))
+    suffix = {"aac": ".m4a", "mp3": ".mp3"}.get(info.audio.get("codec_name"))
+    if suffix:
+        # Strip video, cover art, metadata and additional streams without re-encoding.
+        target = source.with_name("track" + suffix)
+        args = [
+            "ffmpeg",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-y",
+            "-protocol_whitelist",
+            "file",
+            "-i",
+            str(source.resolve()),
+            "-map",
+            "0:a:0",
+            "-vn",
+            "-map_metadata",
+            "-1",
+            "-map_chapters",
+            "-1",
+            "-c:a",
+            "copy",
+            str(target.resolve()),
+        ]
+        try:
+            await run(args, source.parent, 120)
+            if 0 < target.stat().st_size <= UPLOAD_LIMIT:
+                checked = await probe(target)
+                if checked.audio and not checked.video:
+                    return Output(target, max(1, round(checked.duration)))
+        except (ToolError, MediaError):
+            pass
+        target.unlink(missing_ok=True)
+    # Use the measured duration, which can differ from YouTube metadata.
+    for rate in sorted(MP3_RATES, reverse=True):
+        if fits_audio(rate, info.duration):
+            try:
+                return await convert(source, Choice("a", rate))
+            except TooLarge:
+                continue
+    raise MediaError(t("inline.too_large"))
