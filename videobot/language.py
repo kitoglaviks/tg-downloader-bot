@@ -18,6 +18,8 @@ from .store import DOWNLOAD_PRICE, Store
 
 COMMANDS = (
     "start",
+    "search",
+    "music",
     "help",
     "language",
     "limits",

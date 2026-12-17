@@ -199,7 +199,8 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
             },
             {**combined, "url": root + "/silent.mp4", "format_id": "video", "acodec": "none"},
         ]
-        for index, formats in enumerate(([combined], split)):
+        audio_only = [split[0]]
+        for index, formats in enumerate(([combined], split, audio_only)):
             fake = {
                 "id": "test123",
                 "extractor": "youtube",
@@ -217,7 +218,11 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
                 25,
             )
             clip = describe(URL, result)
-            for choice in (Choice("v", 360), Choice("a", 192), Choice("v", 540)):
+            choices = (Choice("v", 360), Choice("a", 192), Choice("v", 540))
+            if formats is audio_only:
+                self.assertEqual([c.code for c in clip.choices()], ["a128", "a192", "a320"])
+                choices = (Choice("a", 192),)
+            for choice in choices:
                 with self.subTest(index=index, choice=choice):
                     work = self.folder / f"download-{index}-{choice.code}"
                     work.mkdir()

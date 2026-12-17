@@ -3,7 +3,7 @@
 import re
 from urllib.parse import parse_qs, urlsplit
 
-YOUTUBE = {"youtube.com", "www.youtube.com", "m.youtube.com"}
+YOUTUBE = {"youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com"}
 TIKTOK = {"tiktok.com", "www.tiktok.com", "m.tiktok.com"}
 TIKTOK_SHORT = {"vm.tiktok.com", "vt.tiktok.com"}
 INSTAGRAM = {"instagram.com", "www.instagram.com", "m.instagram.com", "instagr.am"}
@@ -50,7 +50,7 @@ def playlist_url(text: str) -> str | None:
     if not parts:
         return None
     host = parts.netloc.lower()
-    direct = host in YOUTUBE | {"music.youtube.com"} and parts.path.rstrip("/") == "/playlist"
+    direct = host in YOUTUBE and parts.path.rstrip("/") == "/playlist"
     if not direct and not (host in YOUTUBE | {"youtu.be", "www.youtu.be"} and video_url(text)):
         return None
     try:

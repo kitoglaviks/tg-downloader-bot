@@ -66,10 +66,13 @@ class Clip:
     cached: bytes | None = None
     post: PhotoPost | None = None
     chapters: tuple[Chapter, ...] = ()
+    audio_only: bool = False
 
     def choices(self) -> list[Choice]:
         if self.post:
             return [Choice("p", len(self.post.images)), *self.audio_choices()]
+        if self.audio_only:
+            return self.audio_choices()
         # Also offer a native, non-standard size such as 540p.
         top = min(1080, max(self.sides, default=1080))
         sizes = sorted({top, *(size for size in VIDEO_SIZES if size < top)}, reverse=True)
@@ -145,7 +148,18 @@ def describe(url: str, payload: bytes) -> Clip:
         raise MediaError(t("media.unavailable"))
     formats = [f for f in data.get("formats") or [data] if not f.get("has_drm")]
     video = [f for f in formats if f.get("vcodec") != "none" and f.get("ext") != "mhtml"]
-    if not video:
+    # YouTube Music may expose a playable track without a video stream.
+    # Keep TikTok's audio-only response on its existing photo-post path.
+    audio_only = (
+        not video
+        and url.startswith("https://www.youtube.com/watch?")
+        and any(
+            f.get("vcodec") == "none" and f.get("acodec") not in (None, "", "none")
+            for f in formats
+            if f.get("ext") != "mhtml"
+        )
+    )
+    if not video and not audio_only:
         error = NoVideo if formats and all(f.get("vcodec") == "none" for f in formats) else MediaError
         raise error(t("media.no_video"))
     audio = any(f.get("acodec") != "none" and f.get("ext") != "mhtml" for f in formats)
@@ -166,13 +180,19 @@ def describe(url: str, payload: bytes) -> Clip:
         audio,
         cached=cached,
         chapters=extract_chapters(data, duration),
+        audio_only=audio_only,
     )
     if not clip.choices():
         raise MediaError(t("media.too_long"))
     return clip
 
 
-def ytdlp(*, playlist: bool = False) -> list[str]:
+def ytdlp(*, playlist: bool = False, search: bool = False) -> list[str]:
+    extractors = "youtube,tiktok,vm.tiktok,instagram"
+    if search:
+        extractors = "youtube:search,youtube:music:search_url,youtube"
+    elif playlist:
+        extractors = "youtube:tab,youtube:playlist,youtube"
     args = [
         sys.executable,
         "-m",
@@ -180,7 +200,7 @@ def ytdlp(*, playlist: bool = False) -> list[str]:
         "--ignore-config",
         "--no-plugin-dirs",
         "--use-extractors",
-        "youtube:tab,youtube:playlist,youtube" if playlist else "youtube,tiktok,vm.tiktok,instagram",
+        extractors,
         "--no-remote-components",
         "--no-cache-dir",
         "--no-progress",
@@ -195,7 +215,7 @@ def ytdlp(*, playlist: bool = False) -> list[str]:
         "2",
         "--abort-on-unavailable-fragments",
     ]
-    if playlist:
+    if playlist or search:
         args.extend(["--yes-playlist", "--flat-playlist", "--lazy-playlist"])
     else:
         args.extend(["--no-playlist", "--playlist-items", "1"])

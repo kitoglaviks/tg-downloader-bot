@@ -8,9 +8,20 @@ The bot uses Russian for Russian Telegram clients and English for other language
 
 Five downloads per day are free. Check your balance with `/limits` or try `/luck` for a bonus. When sales are enabled, `/buy` adds one download for one Telegram Star. Admins manage sales and promotions in `/admin`.
 
+## YouTube search
+
+| Search | Private chat | Any chat |
+| --- | --- | --- |
+| Videos | `Big Buck Bunny` or `/search Big Buck Bunny` | `@YourBot Big Buck Bunny` |
+| Songs | `/music Mozart Lacrimosa` | `@YourBot music Mozart Lacrimosa` |
+
+Enable inline mode once with `/setinline` in [BotFather](https://t.me/BotFather). Select your bot and enter a prompt such as `Search YouTube or type music and a song title`. Replace `@YourBot` with its username. No YouTube API key is required.
+
+Selecting a result in another chat shares a YouTube card. Its MP3 and MP4 buttons open quality selection in private. To keep the result private, use the button above the list. Only a successful file delivery counts toward the recipient's quota.
+
 ## Kubernetes
 
-Build and push the image using the root [Dockerfile](Dockerfile). Update `image` in [bot-k8s.yml](bot-k8s.yml). The manifest requests an 8 GiB `local-path` volume for SQLite at `/data/bot.sqlite3`.
+Build and push the image using the root [Dockerfile](Dockerfile). Update `image` in [bot-k8s.yml](bot-k8s.yml). Set the PVC's `mountPath` to `/data` so SQLite can create the file `/data/bot.sqlite3`. Check the existing database location and volume permissions before upgrading.
 
 Create these Secrets in the Deployment's namespace.
 

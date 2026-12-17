@@ -70,6 +70,7 @@ async def main() -> None:
                 "У бота уже настроен webhook. Для работы через polling используйте отдельного "
                 "бота или отключите прежний webhook."
             )
+        service.inline.username = me.username
         await register_commands(bot)
         cleanup = asyncio.create_task(service.cleanup_loop())
         log.info(
@@ -79,7 +80,7 @@ async def main() -> None:
         )
         await service.dispatcher().start_polling(
             bot,
-            allowed_updates=["message", "callback_query", "pre_checkout_query"],
+            allowed_updates=["message", "callback_query", "pre_checkout_query", "inline_query"],
             close_bot_session=False,
             tasks_concurrency_limit=32,
             tasks_shutdown_timeout=5,

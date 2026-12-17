@@ -21,6 +21,7 @@ from aiogram.types import (
     CallbackQuery,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
+    InlineQuery,
     InputMediaDocument,
     InputMediaPhoto,
     Message,
@@ -46,6 +47,8 @@ from .media import (
 )
 from .playlist import FORMATS, Playlist, choose_format, inspect_playlist
 from .progress import Progress, Report, UploadFile, bar, fraction
+from .search import VIDEO_ID, WATCH, Query, Search, query_from_text
+from .search_ui import PAGE_SIZE, InlineSearch, SearchMenu
 from .store import BONUS, DOWNLOAD_PRICE, FREE, Store
 
 log = logging.getLogger(__name__)
@@ -73,6 +76,8 @@ def menu_text(clip: Clip) -> str:
     note = ""
     if not clip.has_audio:
         note = t("menu.silent")
+    elif clip.audio_only:
+        note = t("menu.song")
     elif not video:
         note = t("menu.audio_only")
     elif not clip.sides:
@@ -129,6 +134,23 @@ class Job:
     collection_url: str | None = None
     playlist: Playlist | None = None
     progress: Progress = field(default_factory=Progress)
+    search: SearchMenu | None = None
+    preferred: str = ""
+
+    def format_keyboard(self, *, again: bool = False) -> InlineKeyboardMarkup:
+        choices = self.clip.choices() if self.clip else []
+        preferred = [c for c in choices if c.kind == self.preferred]
+        markup = keyboard(self.key, preferred or choices, again)
+        extra = []
+        if not again and preferred and len(preferred) < len(choices):
+            extra.append(
+                InlineKeyboardButton(text=t("search.formats"), callback_data=f"{self.key}:more")
+            )
+        if self.search:
+            extra.append(InlineKeyboardButton(text=t("search.back"), callback_data=f"{self.key}:back"))
+        if extra:
+            markup.inline_keyboard.insert(len(markup.inline_keyboard) if again else -1, extra)
+        return markup
 
     @property
     def busy(self) -> bool:
@@ -187,6 +209,8 @@ class VideoBot:
         self.bot = bot
         self.store = store or Store()
         self.language = Language(bot, self.store)
+        self.search = Search()
+        self.inline = InlineSearch(bot, self.search)
         self.access = Access(bot, self.store, admins or set(), allowed)
         self.heartbeat = os.getenv("HEARTBEAT_PATH")
         self.jobs: dict[int, Job] = {}
@@ -209,10 +233,16 @@ class VideoBot:
         dp.update.outer_middleware(self.language.middleware)
         dp.message.register(self.message)
         dp.callback_query.register(self.callback)
+        dp.inline_query.register(self.inline_query)
         dp.pre_checkout_query.register(self.access.checkout)
         return dp
 
+    async def inline_query(self, query: InlineQuery) -> None:
+        await self.inline.answer(query, self.access.permitted(query.from_user.id))
+
     def prune(self) -> None:
+        self.search.prune()
+        self.inline.prune()
         now = time.monotonic()
         for key, sent in list(self.files.items()):
             if sent.expires <= now:
@@ -237,6 +267,8 @@ class VideoBot:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await self.inline.close()
+        await self.search.close()
         self.jobs.clear()
         self.files.clear()
         self.store.close()
@@ -304,13 +336,20 @@ class VideoBot:
             return
         self.prune()
         job = self.jobs.get(user)
-        if command in {"/start", "/help"}:
+        parts = text.split(maxsplit=1)
+        arg = parts[1] if len(parts) == 2 else ""
+        start = arg if command == "/start" else ""
+        if command in {"/start", "/help"} and not (
+            start == "search" or start.startswith(("yt_", "find_"))
+        ):
             account = (
                 t("access.admin") + t("help.admin")
                 if user in self.access.admins
                 else t("help.user", free=FREE, bonus=BONUS, download_price=DOWNLOAD_PRICE)
             )
-            await self.bot.send_message(user, t("help.main", account=account))
+            await self.bot.send_message(
+                user, t("help.main", account=account, username=self.inline.username or "botname")
+            )
         elif command == "/cancel":
             if job:
                 await self.cancel(job)
@@ -318,28 +357,95 @@ class VideoBot:
                 await self.bot.send_message(user, t("status.idle"))
         elif job and job.busy:
             await self.bot.send_message(user, t("error.busy"))
-        elif not (url := video_url(text) or playlist_url(text)):
-            await self.bot.send_message(user, t("error.link"))
-        elif not self.store.balance(user).allowed:
-            await self.access.limits(user, t("limits.exhausted"))
-        elif self.full():
-            await self.bot.send_message(user, t("error.overload"))
         else:
+            url = ""
+            query = None
+            preferred = ""
+            if start.startswith("yt_"):
+                match = re.fullmatch(rf"yt_([av])_({VIDEO_ID})", start)
+                if not match:
+                    await self.bot.send_message(user, t("error.link"))
+                    return
+                preferred, url = match[1], WATCH + match[2]
+            elif start.startswith("find_"):
+                query = self.inline.private_query(user, start)
+                if not query:
+                    await self.bot.send_message(user, t("search.expired"))
+                    return
+            elif start == "search" or command in {"/search", "/music"}:
+                music = command == "/music"
+                if not arg or start == "search":
+                    query = Query("", music)
+                else:
+                    query = query_from_text(arg, music=music)
+            else:
+                url = video_url(text) or playlist_url(text)
+                if not url and message.text and not text.startswith("/"):
+                    waiting = job.search.query if job and job.search else None
+                    music = waiting.music if waiting and not waiting.title else None
+                    query = query_from_text(text, music=music)
+            if not url and not query:
+                await self.bot.send_message(user, t("error.link"))
+                return
+            if url and not self.store.balance(user).allowed:
+                await self.access.limits(user, t("limits.exhausted"))
+                return
+            if self.full():
+                await self.bot.send_message(user, t("error.overload"))
+                return
             if not job and len(self.jobs) >= MAX_MENUS:
                 idle = min((j for j in self.jobs.values() if not j.busy), key=lambda j: j.updated)
                 del self.jobs[idle.user]
             previous = job
-            job = self.jobs[user] = Job(user, url)
-            if not url.startswith(PLAYLIST_BASE):
+            job = self.jobs[user] = Job(user, url or "", preferred=preferred)
+            if query:
+                job.search = SearchMenu(query)
+            elif not start and not url.startswith(PLAYLIST_BASE):
                 job.collection_url = playlist_url(text)
             if (
                 previous
+                and url
                 and not previous.playlist
                 and previous.url == url
                 and time.monotonic() - previous.inspected < LINK_LIFETIME
             ):
                 job.clip, job.inspected = previous.clip, previous.inspected
             job.task = asyncio.create_task(self.process(job))
+
+    async def search_callback(self, callback: CallbackQuery, job: Job, code: str):
+        menu = job.search
+        assert menu is not None
+        hits = menu.hits or ()
+        first = menu.page * PAGE_SIZE
+        if self.full():
+            await self.bot.answer_callback_query(callback.id, text=t("error.overload"), show_alert=True)
+            return
+        if job.url and code == "back":
+            job.url, job.clip, job.preferred = "", None, ""
+        elif not job.url and code == "switch" and menu.query.title:
+            job.search = SearchMenu(Query(menu.query.title, not menu.query.music))
+        elif not job.url and code == "next" and first + PAGE_SIZE < len(hits):
+            menu.page += 1
+        elif not job.url and code == "prev" and first:
+            menu.page -= 1
+        elif (
+            not job.url
+            and (pick := re.fullmatch(r"pick([0-9])", code))
+            and first <= int(pick[1]) < min(len(hits), first + PAGE_SIZE)
+        ):
+            if not self.store.balance(job.user).allowed:
+                await self.bot.answer_callback_query(callback.id)
+                await self.access.limits(job.user, t("limits.exhausted"))
+                return
+            job.url = hits[int(pick[1])].url
+            job.preferred = "a" if menu.query.music else ""
+        else:
+            await self.bot.answer_callback_query(callback.id, text=t("error.expired"), show_alert=True)
+            return
+        # A late tap on the previous page must not select a different item.
+        job.key = secrets.token_hex(6)
+        job.task = asyncio.create_task(self.process(job))
+        await self.bot.answer_callback_query(callback.id)
 
     async def callback(self, callback: CallbackQuery) -> None:
         if (callback.data or "").startswith("language:"):
@@ -367,6 +473,9 @@ class VideoBot:
             return
         if job.busy:
             await self.bot.answer_callback_query(callback.id, text=t("error.busy"))
+            return
+        if job.search and (not job.url or code == "back"):
+            await self.search_callback(callback, job, code)
             return
         if job.collection_url and code in ("one", "all"):
             if self.full():
@@ -400,9 +509,10 @@ class VideoBot:
             await self.bot.answer_callback_query(callback.id, text=t("error.expired"))
             return
         if code == "more":
+            job.preferred = ""
             job.updated = time.monotonic()
             await self.bot.answer_callback_query(callback.id)
-            await self.status(job, menu_text(job.clip), keyboard(key, job.clip.choices()))
+            await self.status(job, menu_text(job.clip), job.format_keyboard())
             return
         choice = next((c for c in job.clip.choices() if c.code == code), None)
         if not choice or self.full():
@@ -414,6 +524,20 @@ class VideoBot:
         await self.bot.answer_callback_query(callback.id)
 
     async def show_menu(self, job: Job) -> None:
+        if job.search and not job.url:
+            menu = job.search
+            if not menu.query.title:
+                prompt = t(
+                    "search.song_prompt" if menu.query.music else "search.prompt",
+                    username=self.inline.username or "botname",
+                )
+                await self.status(job, prompt, keyboard(job.key))
+                return
+            if menu.hits is None:
+                await self.status(job, t("search.loading"), keyboard(job.key))
+                menu.hits = await self.search.lookup(menu.query)
+            await self.status(job, *menu.render(job.key))
+            return
         if job.collection_url:
             await self.status(job, t("playlist.choose"), keyboard(job.key, select=True))
             return
@@ -432,7 +556,7 @@ class VideoBot:
                 with TemporaryDirectory(prefix="videobot-") as temp:
                     job.clip = await inspect_link(job.url, Path(temp))
                     job.inspected = time.monotonic()
-        await self.status(job, menu_text(job.clip), keyboard(job.key, job.clip.choices()))
+        await self.status(job, menu_text(job.clip), job.format_keyboard())
 
     async def deliver(self, job: Job, choice: Choice) -> Delivery:
         if cached := await self.resend(job, choice):
@@ -532,7 +656,7 @@ class VideoBot:
             done = t("status.photos_sent") if choice.kind == "p" else t("status.sent")
         with suppress(TelegramAPIError):
             await self.status(
-                job, f"{bar(100)}\n{done}{suffix}", None if listing else keyboard(job.key, again=True)
+                job, f"{bar(100)}\n{done}{suffix}", None if listing else job.format_keyboard(again=True)
             )
 
     async def process(self, job: Job, choice: Choice | None = None) -> None:
@@ -564,8 +688,8 @@ class VideoBot:
                     f"{notice}\n{job.playlist.summary()}\n{job.playlist.resume_url}",
                     keyboard(job.key, resume=True),
                 )
-            elif job.clip:
-                await self.status(job, notice, keyboard(job.key, job.clip.choices()))
+            elif job.clip or (job.search and job.url):
+                await self.status(job, notice, job.format_keyboard())
             else:
                 if self.jobs.get(job.user) is job:
                     del self.jobs[job.user]
