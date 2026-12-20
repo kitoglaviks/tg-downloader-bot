@@ -7,17 +7,17 @@ on:
 
 jobs:
 
-  build:
+  build-and-push-to-reg:
 
     runs-on: ubuntu-latest
 
     steps:
-    - name: Log in to the Container registry
+    - name: Login to the Container registry
       uses: docker/login-action@v3
       with:
         registry: https://registry.envelope-project.xyz
-        username: ${{ secrets.REUSER }}
-        password: ${{ secrets.RPASSWD }}
+        username: ${{ registry.REUSER }}
+        password: ${{ registry.RPASSWD }}
     - name: Makin tags
       id: meta
       uses: docker/metadata-action@v5
