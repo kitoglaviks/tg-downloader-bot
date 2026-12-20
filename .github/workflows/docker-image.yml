@@ -2,9 +2,8 @@ name: Docker Image CI
 
 on:
   push:
-    branches: [ "main" ]
-  pull_request:
-    branches: [ "main" ]
+    tags:
+      - 'v*'
 
 jobs:
 
@@ -13,6 +12,21 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-    - uses: actions/checkout@v4
-    - name: Build the Docker image
-      run: docker build . --file Dockerfile --tag videobot:$(date +%s)
+    - name: Log in to the Container registry
+      uses: docker/login-action@v3
+      with:
+        registry: registry.envelope-project.xyz
+        username: ${{ secrets.REUSER }}
+        password: ${{ secrets.RPASSWD }}
+    - name: Makin tags
+      id: meta
+      uses: docker/metadata-action@v5
+      with:
+        images: registry.envelope-project.xyz/videobot
+        tags: type=semver,pattern={{version}}
+    - name: Build and push Docker image
+      uses: docker/build-push-action@v5
+      with:
+        context: .
+        push: true
+        tags: ${{ steps.meta.outputs.tags }}
