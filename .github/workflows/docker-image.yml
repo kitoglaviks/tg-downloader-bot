@@ -16,8 +16,8 @@ jobs:
       uses: docker/login-action@v3
       with:
         registry: https://registry.envelope-project.xyz
-        username: ${{ registry.REUSER }}
-        password: ${{ registry.RPASSWD }}
+        username: ${{ secrets.REUSER }}
+        password: ${{ secrets.RPASSWD }}
     - name: Makin tags
       id: meta
       uses: docker/metadata-action@v5
