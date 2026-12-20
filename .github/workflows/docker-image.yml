@@ -15,7 +15,7 @@ jobs:
     - name: Log in to the Container registry
       uses: docker/login-action@v3
       with:
-        registry: registry.envelope-project.xyz
+        registry: https://registry.envelope-project.xyz
         username: ${{ secrets.REUSER }}
         password: ${{ secrets.RPASSWD }}
     - name: Makin tags
