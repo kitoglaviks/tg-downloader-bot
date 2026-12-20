@@ -18,7 +18,7 @@ spec:
         - name: registry-secret
       containers:
         - name: videbot
-          image: registry.envelope-project.xyz/videobot:3.5
+          image: registry.envelope-project.xyz/videobot:4.0.8
           imagePullPolicy: IfNotPresent
           env:
             - name: BOT_TOKEN
