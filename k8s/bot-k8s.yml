@@ -40,7 +40,7 @@ spec:
               memory: 3Gi
           volumeMounts:
             - name: data
-              mountPath: /data/bot.sqlite3
+              mountPath: /data
       volumes:
         - name: data
           persistentVolumeClaim:
