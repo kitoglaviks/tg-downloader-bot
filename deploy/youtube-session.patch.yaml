@@ -1,0 +1,20 @@
+# Strategic merge patch for k8s/bot-k8s.yml
+spec:
+  template:
+    spec:
+      containers:
+        - name: videbot
+          env:
+            - name: YOUTUBE_COOKIES_FILE
+              value: /run/secrets/youtube/cookies.txt
+          volumeMounts:
+            - name: youtube-cookies
+              mountPath: /run/secrets/youtube
+              readOnly: true
+      volumes:
+        - name: youtube-cookies
+          secret:
+            secretName: videobot-youtube
+            items:
+              - key: cookies.txt
+                path: cookies.txt

@@ -1,0 +1,10 @@
+services:
+  bot:
+    environment:
+      YOUTUBE_COOKIES_FILE: /run/secrets/youtube_cookies
+    secrets:
+      - youtube_cookies
+
+secrets:
+  youtube_cookies:
+    file: ${YOUTUBE_COOKIES_SOURCE:?Set the host path to the YouTube cookie file}
