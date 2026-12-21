@@ -7,7 +7,7 @@ from pathlib import Path
 
 from .i18n import t
 from .links import PLAYLIST_BASE, playlist_url
-from .media import MP3_RATES, VIDEO_SIZES, Choice, Clip, ytdlp
+from .media import MP3_RATES, VIDEO_SIZES, Choice, Clip, RateLimited, explain, ytdlp
 from .process import MediaError, ToolError, run
 
 FIELDS = "%(.{id,ie_key,availability,live_status,playlist_id,playlist_title,playlist_index})j"
@@ -117,7 +117,10 @@ async def inspect_playlist(url: str, folder: Path) -> Playlist:
             ytdlp(playlist=True) + ["--skip-download", "--print", FIELDS, "--", base], folder, 120
         )
     except ToolError as error:
+        reason = explain(error, youtube=True)
+        if isinstance(reason, RateLimited):
+            raise reason from None
         if "429" in str(error):
-            raise MediaError(t("playlist.rate_limit")) from None
+            raise RateLimited(t("playlist.rate_limit")) from None
         raise MediaError(t("playlist.unavailable")) from None
     return parse_playlist(url, payload)

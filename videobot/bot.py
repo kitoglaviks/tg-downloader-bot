@@ -607,6 +607,7 @@ class VideoBot:
         listing = job.playlist
         assert listing is not None
         listing.choice = choice
+        next_request = 0.0
         while not listing.finished:
             url = listing.entries[listing.cursor]
             if url is None:
@@ -620,8 +621,12 @@ class VideoBot:
             job.progress.heading = listing.heading
             job.progress.begin(t("status.formats"))
             try:
+                # Count download, encoding and upload time towards the gap between requests.
+                if (delay := next_request - time.monotonic()) > 0:
+                    await asyncio.sleep(delay)
                 async with self.fetches:
                     with TemporaryDirectory(prefix="videobot-") as temp:
+                        next_request = time.monotonic() + formats.YOUTUBE_INTERVAL
                         job.clip = await inspect_link(url, Path(temp))
                 selected = choose_format(job.clip, choice)
                 job.progress.heading += "\n" + job.clip.title[:85]

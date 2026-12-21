@@ -67,6 +67,7 @@ async def run(
             "BOT_API_BASE",
             "TELEGRAM_API_ID",
             "TELEGRAM_API_HASH",
+            "YOUTUBE_COOKIES_FILE",
         }
     }
     env["PYTHONIOENCODING"] = "utf-8"

@@ -77,6 +77,8 @@
   "media.too_long": "This video is too long to send as a single file. Try a shorter one.",
   "media.format": "This format is unavailable. Choose another option or send the link again.",
   "media.rate_limit": "The platform is temporarily limiting requests. Please try again later.",
+  "media.youtube_check": "YouTube asked the bot server to verify that it is human. Try again later. If the check persists, contact the bot administrator.",
+  "media.youtube_session": "The bot server could not use its YouTube session. Contact the bot administrator.",
   "media.forbidden": "The platform rejected the bot's request (HTTP 403). Check whether the video opens without signing in or try again later.",
   "media.login": "This platform requires you to sign in. The bot can only access public videos that don't require a login.",
   "media.full_link": "Open the video in a browser and send the full URL from the address bar.",

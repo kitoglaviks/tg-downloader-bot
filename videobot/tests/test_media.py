@@ -118,12 +118,12 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
     async def test_process_limits(self):
         with self.assertRaises(MediaError):
             await run([sys.executable, "-c", "import time; time.sleep(20)"], self.folder, 0.2)
-        with patch.dict(os.environ, {"BOT_TOKEN": "dummy", "ALLOWED_USER_IDS": "345"}):
+        with patch.dict(os.environ, BOT_TOKEN="dummy", ALLOWED_USER_IDS="345", YOUTUBE_COOKIES_FILE="bad"):
             await run(
                 [
                     sys.executable,
                     "-c",
-                    "import os; assert not {'BOT_TOKEN','ALLOWED_USER_IDS'} & set(os.environ)",
+                    "import os; assert not {'BOT_TOKEN','ALLOWED_USER_IDS','YOUTUBE_COOKIES_FILE'} & set(os.environ)",
                 ],
                 self.folder,
                 5,
@@ -244,6 +244,19 @@ class PipelineTests(unittest.IsolatedAsyncioTestCase):
                         self.assertEqual(
                             (out.width, out.height), (choice.value, 640 if choice.value == 360 else 960)
                         )
+        # Exercise the actual yt-dlp filter and cookie file handling against the local audio.
+        secret = self.folder / "mounted.txt"
+        fixture = b"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tSID\tfixture\n"
+        secret.write_bytes(fixture)
+        work = self.folder / "session"
+        work.mkdir()
+        data = dict(fake, id=URL[-11:], availability="public", age_limit=0, formats=audio_only)
+        clip = describe(URL, json.dumps(data).encode(), youtube_session=True)
+        with patch.dict(os.environ, YOUTUBE_COOKIES_FILE=str(secret)):
+            source = await download(clip, Choice("a", 192), work)
+        self.assertEqual(source.read_bytes(), (web / "sound.m4a").read_bytes())
+        self.assertEqual(secret.read_bytes(), fixture)
+        self.assertFalse(list(work.glob("*.txt")))
         with patch("videobot.media.UPLOAD_LIMIT", 100), self.assertRaises(MediaError):
             await convert(web / "clip.mp4", Choice("a", 320))
 

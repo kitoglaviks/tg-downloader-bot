@@ -1,5 +1,6 @@
 """Read public metadata, fetch one media item, and prepare Telegram-compatible files."""
 
+import asyncio
 import json
 import math
 import os
@@ -7,8 +8,10 @@ import re
 import shutil
 import struct
 import sys
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from . import process
 from .chapters import Chapter, extract_chapters
@@ -21,6 +24,8 @@ from .tiktok import download_photos as fetch_images
 
 UPLOAD_LIMIT = 49_000_000
 SOURCE_LIMIT = 380_000_000
+YOUTUBE_WATCH = "https://www.youtube.com/watch?v="
+YOUTUBE_INTERVAL = 5
 
 
 def configure_limits(megabytes: int):
@@ -67,6 +72,7 @@ class Clip:
     post: PhotoPost | None = None
     chapters: tuple[Chapter, ...] = ()
     audio_only: bool = False
+    youtube_session: bool = False
 
     def choices(self) -> list[Choice]:
         if self.post:
@@ -131,6 +137,10 @@ class RateLimited(MediaError):
     """Further playlist requests should wait, keeping the current position."""
 
 
+class YouTubeCheck(RateLimited):
+    """YouTube challenged the server, independently of the video's visibility."""
+
+
 class TooLarge(MediaError):
     """Encoded media exceeds the configured Telegram limit."""
 
@@ -139,9 +149,14 @@ class NoVideo(MediaError):
     """The extractor returned an audio-only publication."""
 
 
-def describe(url: str, payload: bytes) -> Clip:
+def _without_credentials(obj: dict) -> dict:
+    # yt-dlp may include per-format cookies in --dump-json.
+    return {k: v for k, v in obj.items() if k.lower() not in {"cookie", "cookies", "authorization"}}
+
+
+def describe(url: str, payload: bytes, *, youtube_session: bool = False) -> Clip:
     try:
-        data = json.loads(payload)
+        data = json.loads(payload, object_hook=_without_credentials if youtube_session else None)
     except (ValueError, UnicodeError):
         raise MediaError(t("media.unavailable")) from None
     if not isinstance(data, dict) or data.get("_type", "video") != "video":
@@ -150,13 +165,22 @@ def describe(url: str, payload: bytes) -> Clip:
         raise MediaError(t("media.live"))
     if data.get("availability") in {"private", "premium_only", "subscriber_only", "needs_auth"}:
         raise MediaError(t("media.unavailable"))
+    if youtube_session:
+        # A server session must never grant a Telegram user access to restricted content.
+        if (
+            data.get("availability") != "public"
+            or number(data.get("age_limit")) >= 18
+            or data.get("id") != url.removeprefix(YOUTUBE_WATCH)
+        ):
+            raise MediaError(t("media.unavailable"))
+        payload = json.dumps(data, ensure_ascii=False).encode()
     formats = [f for f in data.get("formats") or [data] if not f.get("has_drm")]
     video = [f for f in formats if f.get("vcodec") != "none" and f.get("ext") != "mhtml"]
     # YouTube Music may expose a playable track without a video stream.
     # Keep TikTok's audio-only response on its existing photo-post path.
     audio_only = (
         not video
-        and url.startswith("https://www.youtube.com/watch?")
+        and url.startswith(YOUTUBE_WATCH)
         and any(
             f.get("vcodec") == "none" and f.get("acodec") not in (None, "", "none")
             for f in formats
@@ -185,6 +209,7 @@ def describe(url: str, payload: bytes) -> Clip:
         cached=cached,
         chapters=extract_chapters(data, duration),
         audio_only=audio_only,
+        youtube_session=youtube_session,
     )
     if not clip.choices():
         raise MediaError(t("media.too_long"))
@@ -231,14 +256,31 @@ def ytdlp(*, playlist: bool = False, search: bool = False) -> list[str]:
     return args
 
 
-def explain(error: ToolError) -> MediaError:
-    detail = str(error).lower()
+def explain(error: ToolError, *, youtube: bool = False) -> MediaError:
+    detail = str(error).lower().replace("’", "'")
+    if "http error 429" in detail or "http 429" in detail or "too many requests" in detail:
+        return RateLimited(t("media.rate_limit"))
+    if youtube or "[youtube" in detail:
+        if "this content isn't available, try again later" in detail:
+            return RateLimited(t("media.rate_limit"))
+        if any(
+            s in detail
+            for s in ("private video", "confirm your age", "age-restricted", "members-only")
+        ):
+            return MediaError(t("media.login"))
+        challenges = (
+            "not a bot",
+            "not a robot",
+            "this helps protect our community",
+            "вы не бот",
+            "вы не робот",
+        )
+        if any(phrase in detail for phrase in challenges):
+            return YouTubeCheck(t("media.youtube_check"))
     if any(part in detail for part in ("larger than", "max-filesize", "file is too large")):
         return MediaError(t("media.too_large"))
     if "requested format is not available" in detail:
         return MediaError(t("media.format"))
-    if "http error 429" in detail or "too many requests" in detail:
-        return RateLimited(t("media.rate_limit"))
     if "http error 403" in detail:
         return MediaError(t("media.forbidden"))
     if any(part in detail for part in ("sign in", "login required", "private video", "log in")):
@@ -246,6 +288,31 @@ def explain(error: ToolError) -> MediaError:
     if "unsupported url" in detail or "no suitable extractor" in detail:
         return MediaError(t("media.full_link"))
     return MediaError(t("media.unavailable"))
+
+
+@contextmanager
+def youtube_cookies(folder: Path, enabled: bool):
+    """Give each yt-dlp process its own writable copy of a read-only server secret."""
+    if not enabled:
+        yield ()
+        return
+    try:
+        source = Path(os.environ["YOUTUBE_COOKIES_FILE"])
+        lines = source.read_bytes().splitlines()
+    except (KeyError, OSError):
+        raise RateLimited(t("media.youtube_session")) from None
+    cookies = []
+    for line in lines:
+        fields = line.removeprefix(b"#HttpOnly_").split(b"\t")
+        domain = fields[0].lower().lstrip(b".")
+        if len(fields) == 7 and (domain == b"youtube.com" or domain.endswith(b".youtube.com")):
+            cookies.append(line)
+    if not cookies:
+        raise RateLimited(t("media.youtube_session"))
+    with TemporaryDirectory(dir=folder) as private:
+        copy = Path(private) / "cookies.txt"
+        copy.write_bytes(b"# Netscape HTTP Cookie File\n" + b"\n".join(cookies) + b"\n")
+        yield ("--cookies", str(copy.resolve()))
 
 
 async def photo_clip(url: str) -> Clip:
@@ -261,7 +328,21 @@ async def inspect_link(url: str, folder: Path) -> Clip:
     if "/photo/" in url:
         return await photo_clip(url)
     try:
-        payload = await run(ytdlp() + ["--dump-json", "--simulate", "-f", "b*", "--", url], folder, 80)
+        return await _inspect_video(url, folder)
+    except YouTubeCheck:
+        if not url.startswith(YOUTUBE_WATCH):
+            raise
+    # Retry only the challenged item, never a private video or an HTTP 429.
+    await asyncio.sleep(YOUTUBE_INTERVAL)
+    return await _inspect_video(url, folder, session=bool(os.getenv("YOUTUBE_COOKIES_FILE")))
+
+
+async def _inspect_video(url: str, folder: Path, *, session: bool = False) -> Clip:
+    try:
+        with youtube_cookies(folder, session) as cookies:
+            args = ytdlp() + [*cookies, "--dump-json", "--simulate", "-f", "b*", "--", url]
+            payload = await run(args, folder, 80)
+        return describe(url, payload, youtube_session=session)
     except ToolError as error:
         # Shared photo posts can also have a /video/ URL and only an audio stream in yt-dlp.
         if url.startswith("https://www.tiktok.com/") and any(
@@ -269,23 +350,24 @@ async def inspect_link(url: str, folder: Path) -> Clip:
             for tag in ("requested format is not available", "no video formats")
         ):
             return await photo_clip(url)
-        raise explain(error) from None
-    try:
-        return describe(url, payload)
+        raise explain(error, youtube=url.startswith(YOUTUBE_WATCH)) from None
     except NoVideo:
         if url.startswith("https://www.tiktok.com/"):
             return await photo_clip(url)
         raise
 
 
-def download_args(clip: Clip, choice: Choice, *, progress: bool = False) -> list[str]:
+def download_args(
+    clip: Clip, choice: Choice, *, progress: bool = False, cookies: tuple[str, ...] = ()
+) -> list[str]:
     args = ytdlp() + [
+        *cookies,
         "--no-simulate",
         "--max-filesize",
         str(SOURCE_LIMIT),
         "--quiet",
         "--match-filters",
-        "!is_live",
+        "!is_live & availability=public & age_limit<18" if clip.youtube_session else "!is_live",
         "--concurrent-fragments",
         "2",
         "--merge-output-format",
@@ -338,15 +420,17 @@ async def download(clip: Clip, choice: Choice, folder: Path, *, report: Report |
         return await download_sound(clip.post, folder, report=report)
     if clip.cached:
         (folder / "clip.json").write_bytes(clip.cached)
+    youtube = clip.url.startswith(YOUTUBE_WATCH)
     try:
-        await run(
-            download_args(clip, choice, progress=report is not None),
-            folder,
-            max(420, SOURCE_LIMIT // 700_000),
-            on_line=(lambda line: download_line(line, report)) if report else None,
-        )
+        with youtube_cookies(folder, youtube and clip.youtube_session) as cookies:
+            await run(
+                download_args(clip, choice, progress=report is not None, cookies=cookies),
+                folder,
+                max(420, SOURCE_LIMIT // 700_000),
+                on_line=(lambda line: download_line(line, report)) if report else None,
+            )
     except ToolError as error:
-        raise explain(error) from None
+        raise explain(error, youtube=youtube) from None
     matches = [
         p
         for p in folder.glob("input.*")

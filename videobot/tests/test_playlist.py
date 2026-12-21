@@ -13,7 +13,7 @@ from aiogram.methods import SendVideo
 
 from videobot.bot import VideoBot
 from videobot.links import PLAYLIST_BASE, playlist_url, video_url
-from videobot.media import Choice, Clip, MediaError, Output, RateLimited, explain
+from videobot.media import Choice, Clip, MediaError, Output, RateLimited, explain, inspect_link
 from videobot.playlist import choose_format, inspect_playlist, parse_playlist
 from videobot.process import ToolError
 
@@ -114,6 +114,7 @@ class Links(unittest.IsolatedAsyncioTestCase):
 
 class PlaylistTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        self.enterContext(patch("videobot.media.YOUTUBE_INTERVAL", 0))
         self.bot = Bot("123456789:offline_only")
         self.service = VideoBot(self.bot, set())
         self.dp = self.service.dispatcher()
@@ -296,6 +297,63 @@ class PlaylistTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(
             self.inspect.await_args_list[0].args[0], self.inspect.await_args_list[1].args[0]
         )
+
+    async def test_album_challenge_retries_then_resumes_same_track(self):
+        key = "OLAK5uy_l3oNfCAi1aJqGqQUAg_1L7khLzhZGqdbE"
+        self.pages.return_value = payload(7).replace(KEY.encode(), key.encode())
+        job = await self.message(WATCH + IDS[0] + "&list=" + key)
+        await self.select(job, "all")
+        self.inspect.side_effect = inspect_link
+        challenge = ToolError("ERROR: [youtube] Sign in to confirm you’re not a bot. --cookies")
+        response = b'{"title":"Test","duration":10,"formats":[{"vcodec":"none","acodec":"aac"}]}'
+        with (
+            patch.dict("os.environ", YOUTUBE_COOKIES_FILE=""),
+            patch(
+                "videobot.media.run",
+                side_effect=[
+                    response,
+                    challenge,
+                    challenge,
+                    response,
+                    response,
+                    response,
+                    response,
+                ],
+            ) as proc,
+        ):
+            await self.select(job, "a192")
+            self.assertEqual(
+                (job.playlist.cursor, job.playlist.sent, job.playlist.skipped), (1, 1, [])
+            )
+            self.assertEqual(self.service.store.balance(USER).used, 1)
+            status = self.bot.edit_message_text.await_args.kwargs
+            self.assertIn("Я не робот", status["text"])
+            self.assertIn("&index=2", status["text"])
+            self.assertNotIn("--cookies", status["text"])
+            self.assertEqual(
+                status["reply_markup"].inline_keyboard[0][0].callback_data, job.key + ":resume"
+            )
+            await self.select(job, "resume")
+            self.assertEqual(
+                [c.args[0][-1] for c in proc.await_args_list],
+                [WATCH + IDS[i] for i in [0, 1, 1, 1, 2, 3, 4]],
+            )
+        self.assertEqual(job.playlist.cursor, 5)
+        self.assertEqual(self.bot.send_audio.await_count, 5)
+        self.assertEqual(self.service.store.balance(USER).used, 5)
+
+    async def test_challenge_on_download_pauses_without_any_skips(self):
+        self.pages.return_value = payload(7)
+        job = await self.message()
+        self.download.side_effect = explain(
+            ToolError("[youtube] Sign in to confirm you're not a bot")
+        )
+        await self.select(job, "a192")
+        self.inspect.assert_awaited_once()
+        self.assertEqual(job.playlist.cursor, 0)
+        self.assertEqual(job.playlist.skipped, [])
+        self.assertEqual(self.service.store.balance(USER).used, 0)
+        self.assertIn("&index=1", self.bot.edit_message_text.await_args.kwargs["text"])
 
     async def test_cancel_stops_all_remaining_files(self):
         started = asyncio.Event()
